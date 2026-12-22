@@ -25,7 +25,20 @@ export default function Router() {
         { element: <NewPasswordPage />, path: "new-password" },
         { element: <VerifyPage />, path: "verify" },
         { element: <VerifyPage />, path: "Verify" },
+        { element: <LinkDevicePage />, path: "link" },
+        { element: <LinkDevicePage />, path: "link-device" },
+        { element: <LinkDevicePage />, path: "web" },
       ],
+    },
+    {
+      path: "/link",
+      element: <MainLayout />,
+      children: [{ index: true, element: <LinkDevicePage /> }],
+    },
+    {
+      path: "/web",
+      element: <MainLayout />,
+      children: [{ index: true, element: <LinkDevicePage /> }],
     },
     {
       path: "/",
@@ -33,6 +46,10 @@ export default function Router() {
       children: [
         {
           index: true,
+          element: <GeneralApp />,
+        },
+        {
+          path: "index.html",
           element: <GeneralApp />,
         },
         {
@@ -45,6 +62,10 @@ export default function Router() {
         {
           path: "call",
           element: <CallPage />,
+        },
+        {
+          path: "call-link/:code",
+          element: <CallLinkPage />,
         },
         {
           path: "Profile",
@@ -79,6 +100,8 @@ const Settings = Loadable(lazy(() => import("../pages/dashboard/Settings")));
 
 const CallPage = Loadable(lazy(() => import("../pages/dashboard/call")));
 
+const CallLinkPage = Loadable(lazy(() => import("../pages/dashboard/CallLinkPage")));
+
 const GroupPage = Loadable(lazy(() => import("../pages/dashboard/Group")));
 
 const Page404 = Loadable(lazy(() => import("../pages/Page404")));
@@ -89,3 +112,6 @@ const StatusPage = Loadable(lazy(() => import("../pages/dashboard/Status")));
 
 const VerifyPage = Loadable(lazy(() => import("../pages/auth/Verify")));
 
+const LinkDevicePage = Loadable(
+  lazy(() => import("../pages/auth/LinkDevicePage"))
+);

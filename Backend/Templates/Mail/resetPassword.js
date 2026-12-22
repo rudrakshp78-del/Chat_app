@@ -1,6 +1,9 @@
+const { escapeHtml, isSafeHttpUrl } = require("../../utils/authTokens");
+
 module.exports = (name, link) => {
   const currentYear = new Date().getFullYear();
-  const userName = name ? String(name).trim() : "there";
+  const userName = escapeHtml(name ? String(name).trim() : "there");
+  const safeLink = escapeHtml(isSafeHttpUrl(link) ? String(link).trim() : "#");
 
   return `<!DOCTYPE html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml">
@@ -155,7 +158,7 @@ module.exports = (name, link) => {
         </p>
 
         <div class="button-container">
-          <a href="${link}" target="_blank" class="reset-button">Reset Password</a>
+          <a href="${safeLink}" target="_blank" rel="noopener noreferrer" class="reset-button">Reset Password</a>
         </div>
 
         <div class="notice-box">
@@ -170,7 +173,7 @@ module.exports = (name, link) => {
 
         <div class="raw-link-box">
           If the button above does not work, copy and paste this link into your web browser:<br>
-          <a href="${link}" class="raw-link" target="_blank">${link}</a>
+          <a href="${safeLink}" class="raw-link" target="_blank" rel="noopener noreferrer">${safeLink}</a>
         </div>
       </div>
       <div class="footer">

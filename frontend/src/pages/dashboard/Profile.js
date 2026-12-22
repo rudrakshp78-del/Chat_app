@@ -31,7 +31,7 @@ const Profile = () => {
           >
             {/* Header */}
             <Stack direction="row" alignItems={"center"} spacing={2}>
-              <IconButton onClick={() => navigate("/app")}>
+              <IconButton onClick={() => (window.history.length > 1 ? navigate(-1) : navigate("/app"))}>
                 <CaretLeft size={24} color={"#4B4B4B"} />
               </IconButton>
 

@@ -31,19 +31,40 @@ const userSchema = new mongoose.Schema({
   ],
   email: {
     type: String,
-    required: [true, "Email is required"],
+    required: false,
     lowercase: true,
     trim: true,
+    default: undefined,
     validate: {
       validator: function (email) {
-        return String(email)
-          .toLowerCase()
-          .match(
-            /^(([^<>()[\]\\.,;:\s@"]+(\.[^<>()[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/
-          );
+        if (!email) return true;
+        return Boolean(
+          String(email)
+            .toLowerCase()
+            .match(
+              /^(([^<>()[\]\\.,;:\s@"]+(\.[^<>()[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/
+            )
+        );
       },
       message: (props) => `Email (${props.value}) is invalid!`,
     },
+  },
+  phone: {
+    type: String,
+    trim: true,
+    default: undefined,
+    validate: {
+      validator: function (phone) {
+        if (!phone) return true;
+        return /^\+[1-9]\d{7,14}$/.test(String(phone));
+      },
+      message: (props) => `Phone number (${props.value}) is invalid!`,
+    },
+  },
+  signupChannel: {
+    type: String,
+    enum: ["email", "phone"],
+    default: "email",
   },
   password: {
     type: String,
@@ -111,10 +132,186 @@ const userSchema = new mongoose.Schema({
     enum: ["Online", "Offline"],
     default: "Offline",
   },
-  fcm_token: {
+  lastSeen: {
+    type: Date,
+    default: Date.now,
+  },
+  archivedChats: [
+    {
+      type: String,
+      trim: true,
+    },
+  ],
+  pinnedChats: [
+    {
+      type: String,
+      trim: true,
+    },
+  ],
+  mutedChats: [
+    {
+      chatId: {
+        type: String,
+        required: true,
+        trim: true,
+      },
+      mutedUntil: {
+        type: mongoose.Schema.Types.Mixed,
+        default: "always",
+      },
+      duration: {
+        type: String,
+        default: "always",
+      },
+      label: {
+        type: String,
+        default: "Always",
+      },
+      mutedAt: {
+        type: Number,
+        default: Date.now,
+      },
+    },
+  ],
+  linkedDevices: [
+    {
+      deviceId: {
+        type: String,
+        required: true,
+      },
+      deviceName: {
+        type: String,
+        default: "Web Browser",
+      },
+      browser: {
+        type: String,
+        default: "Browser",
+      },
+      os: {
+        type: String,
+        default: "Desktop",
+      },
+      ipAddress: {
+        type: String,
+        default: "",
+      },
+      location: {
+        type: String,
+        default: "",
+      },
+      linkedAt: {
+        type: Date,
+        default: Date.now,
+      },
+      lastActive: {
+        type: Date,
+        default: Date.now,
+      },
+    },
+  ],
+  privacy: {
+    lastSeen: {
+      type: String,
+      enum: ["Everyone", "My Contacts", "Nobody"],
+      default: "Everyone",
+    },
+    profilePhoto: {
+      type: String,
+      enum: ["Everyone", "My Contacts", "Nobody"],
+      default: "Everyone",
+    },
+    about: {
+      type: String,
+      enum: ["Everyone", "My Contacts", "Nobody"],
+      default: "Everyone",
+    },
+    readReceipts: {
+      type: Boolean,
+      default: true,
+    },
+    groups: {
+      type: String,
+      enum: ["Everyone", "My Contacts", "Nobody"],
+      default: "Everyone",
+    },
+    disappearingTimer: {
+      type: String,
+      default: "Off",
+    },
+    screenSecurity: {
+      type: Boolean,
+      default: true,
+    },
+    lockedChats: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+  },
+  security: {
+    twoStepEnabled: {
+      type: Boolean,
+      default: false,
+    },
+    twoStepPinHash: {
+      type: String,
+      select: false,
+      default: "",
+    },
+    appLockTimeout: {
+      type: String,
+      default: "15 minutes",
+    },
+    securityNotifications: {
+      type: Boolean,
+      default: true,
+    },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+  },
+  activeSessions: [
+    {
+      sessionId: { type: String, required: true },
+      deviceName: { type: String, default: "Device" },
+      userAgent: { type: String, default: "" },
+      ipAddress: { type: String, default: "" },
+      createdAt: { type: Date, default: Date.now },
+      lastActive: { type: Date, default: Date.now },
+      revoked: { type: Boolean, default: false },
+    },
+  ],
+  publicKey: {
     type: String,
     default: "",
-  }
+  },
+  publicKeyUpdatedAt: {
+    type: Date,
+    default: null,
+  },
+  e2eeDevices: [
+    {
+      deviceId: { type: String, required: true },
+      deviceName: { type: String, default: "Device" },
+      publicKey: { type: String, required: true },
+      fingerprint: { type: String, required: true },
+      createdAt: { type: Date, default: Date.now },
+      lastSeenAt: { type: Date, default: Date.now },
+      revoked: { type: Boolean, default: false },
+    },
+  ],
+  statusPrivacy: {
+    mode: {
+      type: String,
+      enum: ["contacts", "except", "only"],
+      default: "contacts",
+    },
+    excludedIds: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
+    includedIds: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
+  },
 });
 
 userSchema.pre("save", async function () {
@@ -178,15 +375,35 @@ userSchema.methods.createPasswordResetToken = function () {
 userSchema.methods.toJSON = function () {
   const obj = this.toObject();
   delete obj.password;
+  delete obj.passwordChangedAt;
   delete obj.otp;
   delete obj.otp_expiry_time;
+  delete obj.otp_attempts;
   delete obj.passwordResetToken;
   delete obj.passwordResetExpires;
+  delete obj.activeSessions;
+  delete obj.socket_id;
+  if (Array.isArray(obj.e2eeDevices)) {
+    obj.e2eeDevices = obj.e2eeDevices.filter((d) => !d.revoked);
+  }
+  if (obj.security) {
+    delete obj.security.twoStepPinHash;
+    delete obj.security.tokenVersion;
+  }
   return obj;
 };
 
 userSchema.index({ verified: 1 });
-userSchema.index({ email: 1 });
+userSchema.index({ email: 1 }, { sparse: true });
+userSchema.index({ phone: 1 }, { sparse: true });
+userSchema.index({ passwordResetToken: 1 }, { sparse: true });
+userSchema.index({ socket_id: 1 }, { sparse: true });
+
+userSchema.pre("validate", function () {
+  if (!this.email && !this.phone) {
+    this.invalidate("email", "Either an email address or a mobile number is required.");
+  }
+});
 
 const User = new mongoose.model("User", userSchema);
 module.exports = User;

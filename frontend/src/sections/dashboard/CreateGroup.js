@@ -24,6 +24,7 @@ import {
 import { FetchDirectConversations } from "../../redux/slices/Conversation";
 import { socket } from "../../socket";
 import { getMockAvatar } from "../../utils/getAvatarUrl";
+import { createGroupInDb } from "../../utils/chatStatesStore";
 
 const Transition = React.forwardRef(function Transition(props, ref) {
   return <Slide direction="up" ref={ref} {...props} />;
@@ -138,30 +139,12 @@ const CreateGroupForm = ({ handleClose }) => {
         }
       }
 
-      const newGroup = {
-        id: `group_${Date.now()}`,
-        img: getMockAvatar(title),
-        name: title,
-        msg:
-          membersList.length > 0
-            ? `Members: ${membersList.join(", ")}`
-            : "Group created",
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        unread: 0,
-        pinned: false,
-        online: true,
-      };
+      await createGroupInDb({
+        title,
+        members: membersList,
+        avatar: getMockAvatar(title),
+      });
 
-      const existing = JSON.parse(
-        localStorage.getItem("trackon_custom_groups") || "[]"
-      );
-      const updated = [newGroup, ...(Array.isArray(existing) ? existing : [])];
-      localStorage.setItem("trackon_custom_groups", JSON.stringify(updated));
-
-      window.dispatchEvent(new CustomEvent("groups_updated"));
       dispatch(
         showSnackbar({
           severity: "success",

@@ -31,6 +31,7 @@ import {
   PaperPlaneTilt,
   Smiley,
   Sticker,
+  Timer,
   User,
   X,
 } from "phosphor-react";
@@ -48,6 +49,16 @@ import { AddDirectMessage, ClearReplyingTo, UpdateConversationOnNewMessage } fro
 import { showSnackbar } from "../../redux/slices/app";
 import getAvatarUrl from "../../utils/getAvatarUrl";
 
+import { getDraft, saveDraft, clearDraft } from "../../utils/draftsStore";
+import { enqueueOutboxEvent } from "../../utils/offlineOutbox";
+import { featuresApi } from "../../utils/featuresApi";
+import {
+  cacheRemotePublicKey,
+  encryptTextForPeer,
+  getCachedRemotePublicKey,
+  isChatE2EEEnabled,
+} from "../../utils/e2eeCrypto";
+import TimeChatDialog from "../TimeChatDialog";
 import PhotoEditorModal from "./PhotoEditorModal";
 import CameraCaptureModal from "./CameraCaptureModal";
 import StickerPickerPopover from "./StickerPickerPopover";
@@ -132,11 +143,13 @@ const Footer = () => {
   const [openStickers, setOpenStickers] = React.useState(false);
   const [openCamera, setOpenCamera] = React.useState(false);
   const [openContactModal, setOpenContactModal] = React.useState(false);
+  const [openTimeChat, setOpenTimeChat] = React.useState(false);
 
   // Photo Editor state (when sharing/editing an image)
   const [editorImageSrc, setEditorImageSrc] = React.useState(null);
 
   const [value, setValue] = React.useState("");
+  const typingTimerRef = React.useRef(null);
 
   // Voice message recording state
   const [isRecording, setIsRecording] = React.useState(false);
@@ -153,9 +166,10 @@ const Footer = () => {
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   };
 
-  // Cleanup media recording streams on unmount
+  // Cleanup media recording streams and typing debounce timer on unmount
   React.useEffect(() => {
     return () => {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
       if (audioStreamRef.current) {
         audioStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -218,6 +232,7 @@ const Footer = () => {
 
       recorder.start(100);
       setIsRecording(true);
+      if (socket.connected && room_id) socket.emit("typing_status", { conversation_id: room_id, to, status: "recording" });
       setRecordingDuration(0);
 
       if (typeof navigator !== "undefined" && navigator.vibrate) {
@@ -258,6 +273,9 @@ const Footer = () => {
     audioChunksRef.current = [];
     setIsRecording(false);
     setRecordingDuration(0);
+    if (socket.connected && room_id) {
+      socket.emit("typing_status", { conversation_id: room_id, to, status: "stopped" });
+    }
 
     if (typeof navigator !== "undefined" && navigator.vibrate) {
       try {
@@ -278,6 +296,7 @@ const Footer = () => {
     const recorder = mediaRecorderRef.current;
     recorder.onstop = () => {
       const mimeType = recorder.mimeType || "audio/webm";
+      const ext = mimeType.includes("mp4") ? "mp4" : mimeType.includes("aac") ? "aac" : mimeType.includes("ogg") ? "ogg" : "webm";
       const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
 
       if (audioBlob.size < 300 && finalDuration < 1) {
@@ -291,11 +310,21 @@ const Footer = () => {
         return;
       }
 
+      if (!socket.connected) {
+        dispatch(showSnackbar({ severity: "error", message: "You are offline. Voice message was not sent." }));
+        cancelVoiceRecording();
+        return;
+      }
+
       const reader = new FileReader();
+      reader.onerror = () => {
+        dispatch(showSnackbar({ severity: "error", message: "Could not read recorded audio." }));
+      };
       reader.onloadend = () => {
         const base64Audio = reader.result;
         const tempId = `temp_voice_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
         const durationSec = Math.max(1, finalDuration);
+        const fileName = `voice_${Date.now()}.${ext}`;
 
         const optimisticVoice = {
           id: tempId,
@@ -305,7 +334,7 @@ const Footer = () => {
           message: `🎤 Voice message (${formatRecordingTime(durationSec)})`,
           file: base64Audio,
           url: base64Audio,
-          fileName: `voice_${Date.now()}.webm`,
+          fileName,
           duration: durationSec,
           created_at: new Date().toISOString(),
           incoming: false,
@@ -325,18 +354,27 @@ const Footer = () => {
           })
         );
 
-        socket.emit("file_message", {
-          temp_id: tempId,
-          to,
-          from,
-          text: `🎤 Voice message (${formatRecordingTime(durationSec)})`,
-          file: base64Audio,
-          url: base64Audio,
-          fileName: `voice_${Date.now()}.webm`,
-          duration: durationSec,
-          conversation_id: room_id,
-          type: "Voice",
-        });
+        socket.emit(
+          "file_message",
+          {
+            temp_id: tempId,
+            to,
+            from,
+            text: `🎤 Voice message (${formatRecordingTime(durationSec)})`,
+            file: base64Audio,
+            url: base64Audio,
+            fileName,
+            duration: durationSec,
+            conversation_id: room_id,
+            type: "Voice",
+          },
+          (res) => {
+            if (res?.status === "error") {
+              dispatch(showSnackbar({ severity: "error", message: res.message || "Voice upload failed" }));
+            }
+          }
+        );
+        socket.emit("typing_status", { conversation_id: room_id, to, status: "stopped" });
 
         if (typeof navigator !== "undefined" && navigator.vibrate) {
           try {
@@ -362,7 +400,20 @@ const Footer = () => {
 
   const handleAudioFilePicked = (file) => {
     if (!file || !room_id) return;
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "error", message: "You are offline. Reconnect to send audio." }));
+      return;
+    }
+    if (!file.type || !file.type.startsWith("audio/")) {
+      dispatch(showSnackbar({ severity: "error", message: "Please select a valid audio file." }));
+      return;
+    }
+    if (file.size > 7.5 * 1024 * 1024) {
+      dispatch(showSnackbar({ severity: "error", message: "Audio file exceeds 7.5 MB upload limit." }));
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => dispatch(showSnackbar({ severity: "error", message: "Failed to read audio file." }));
     reader.onload = (ev) => {
       const dataUrl = ev.target.result;
       const tempId = `temp_audio_${Date.now()}`;
@@ -416,6 +467,12 @@ const Footer = () => {
   );
   const { user_id } = useSelector((state) => state.auth);
 
+  React.useEffect(() => {
+    if (room_id) {
+      setValue(getDraft(`direct_${room_id}`));
+    }
+  }, [room_id]);
+
   const from = (
     user_id ||
     (typeof window !== "undefined" ? window.localStorage.getItem("user_id") : "")
@@ -465,7 +522,16 @@ const Footer = () => {
   // Handle selecting an image file -> open Instagram Story Photo Editor!
   const handleImageFilePicked = (file) => {
     if (!file) return;
+    if (!file.type || !file.type.startsWith("image/") || file.type === "image/svg+xml") {
+      dispatch(showSnackbar({ severity: "error", message: "Unsupported image format (PNG, JPEG, WEBP, GIF only)." }));
+      return;
+    }
+    if (file.size > 7.5 * 1024 * 1024) {
+      dispatch(showSnackbar({ severity: "error", message: "Image exceeds 7.5 MB upload limit." }));
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => dispatch(showSnackbar({ severity: "error", message: "Failed to read image file." }));
     reader.onload = (ev) => {
       setEditorImageSrc(ev.target.result);
     };
@@ -479,6 +545,16 @@ const Footer = () => {
         showSnackbar({
           severity: "warning",
           message: "Please select a conversation first",
+        })
+      );
+      return;
+    }
+
+    if (!socket.connected) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: "You are offline. Reconnect to send photos.",
         })
       );
       return;
@@ -522,37 +598,67 @@ const Footer = () => {
       })
     );
 
-    socket.emit("file_message", {
-      temp_id: tempId,
-      to,
-      from,
-      text: finalCaption,
-      file: dataUrl,
-      url: dataUrl,
-      song: song || undefined,
-      conversation_id: room_id,
-      type: "Media",
-    });
+    socket.emit(
+      "file_message",
+      {
+        temp_id: tempId,
+        to,
+        from,
+        text: finalCaption,
+        file: dataUrl,
+        url: dataUrl,
+        song: song || undefined,
+        conversation_id: room_id,
+        type: "Media",
+      },
+      (res) => {
+        if (res?.status === "error") {
+          dispatch(
+            showSnackbar({
+              severity: "error",
+              message: res.message || "Photo upload failed.",
+            })
+          );
+          return;
+        }
+        dispatch(
+          showSnackbar({
+            severity: "success",
+            message: song ? `Photo shared with "${song.title}" 🎵` : "Photo sent!",
+          })
+        );
+      }
+    );
 
     setEditorImageSrc(null);
     setValue("");
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: song ? `Photo shared with "${song.title}" 🎵` : "Photo sent!",
-      })
-    );
   };
 
-  // Handle Document upload
+  // Handle Document upload (honest size enforcement — never fake-send filename only!)
   const handleDocFilePicked = (file) => {
     if (!file || !room_id) return;
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "error", message: "You are offline. Reconnect to send documents." }));
+      return;
+    }
+    if (file.size > 7.5 * 1024 * 1024) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: `Document exceeds the 7.5 MB limit ("${file.name}"). Please compress or share a smaller file.`,
+        })
+      );
+      return;
+    }
 
-    // If file is <= 5 MB, encode as data URL so recipient can download it directly
-    if (file.size <= 5 * 1024 * 1024) {
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        socket.emit("file_message", {
+    const reader = new FileReader();
+    reader.onerror = () => {
+      dispatch(showSnackbar({ severity: "error", message: "Failed to read document file." }));
+    };
+    reader.onload = (ev) => {
+      socket.emit(
+        "file_message",
+        {
           to,
           from,
           text: value.trim() || file.name,
@@ -561,70 +667,83 @@ const Footer = () => {
           fileName: file.name,
           conversation_id: room_id,
           type: "Document",
-        });
-        setValue("");
-        dispatch(
-          showSnackbar({
-            severity: "success",
-            message: `Document "${file.name}" sent`,
-          })
-        );
-      };
-      reader.readAsDataURL(file);
-    } else {
-      socket.emit("file_message", {
-        to,
-        from,
-        text: value.trim() || file.name,
-        file: file.name,
-        url: file.name,
-        fileName: file.name,
-        conversation_id: room_id,
-        type: "Document",
-      });
-      setValue("");
-      dispatch(
-        showSnackbar({
-          severity: "success",
-          message: `Document "${file.name}" sent`,
-        })
+        },
+        (res) => {
+          if (res?.status === "error") {
+            dispatch(showSnackbar({ severity: "error", message: res.message || "Document upload failed." }));
+            return;
+          }
+          setValue("");
+          dispatch(
+            showSnackbar({
+              severity: "success",
+              message: `Document "${file.name}" sent`,
+            })
+          );
+        }
       );
-    }
+    };
+    reader.readAsDataURL(file);
   };
 
   // Handle Sticker selection
   const handleSendSticker = ({ dataUrl, label }) => {
     if (!room_id) return;
-    socket.emit("file_message", {
-      to,
-      from,
-      text: label || "",
-      file: dataUrl,
-      url: dataUrl,
-      conversation_id: room_id,
-      type: "Media",
-    });
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "error", message: "You are offline. Reconnect to send stickers." }));
+      return;
+    }
+    socket.emit(
+      "file_message",
+      {
+        to,
+        from,
+        text: label || "",
+        file: dataUrl,
+        url: dataUrl,
+        conversation_id: room_id,
+        type: "Media",
+      },
+      (res) => {
+        if (res?.status === "error") {
+          dispatch(showSnackbar({ severity: "error", message: res.message || "Could not send sticker." }));
+        }
+      }
+    );
   };
 
   // Handle Contact card sharing
   const handleSendContactCard = (contactName, contactDetail) => {
     if (!room_id) return;
-    socket.emit("text_message", {
-      to,
-      from,
-      message: `📇 Contact Card: ${contactName}${
-        contactDetail ? ` (${contactDetail})` : ""
-      }`,
-      conversation_id: room_id,
-      type: "Text",
-      reply: "",
-    });
-    setOpenContactModal(false);
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: `Shared contact: ${contactName}`,
-      })
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "error", message: "You are offline. Reconnect to share contacts." }));
+      return;
+    }
+    socket.emit(
+      "text_message",
+      {
+        to,
+        from,
+        message: `📇 Contact Card: ${contactName}${
+          contactDetail ? ` (${contactDetail})` : ""
+        }`,
+        conversation_id: room_id,
+        type: "Text",
+        reply: "",
+      },
+      (res) => {
+        if (res?.status === "error") {
+          dispatch(showSnackbar({ severity: "error", message: res.message || "Could not share contact." }));
+          return;
+        }
+        setOpenContactModal(false);
+        dispatch(
+          showSnackbar({
+            severity: "success",
+            message: `Shared contact: ${contactName}`,
+          })
+        );
+      }
     );
   };
 
@@ -657,24 +776,72 @@ const Footer = () => {
     }
   };
 
-  const handleSendMessage = () => {
+  const handleSendMessage = async () => {
     const trimmed = value.trim();
     if (!trimmed) return;
     if (!room_id) {
       return;
     }
 
-    const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
+    const useE2EE = isChatE2EEEnabled(room_id);
+    let wireMessage = trimmed;
+    let encrypted = false;
+    let encryptionMeta = null;
+
+    if (useE2EE) {
+      try {
+        let peerPub = to ? getCachedRemotePublicKey(to) : "";
+        if (!peerPub && to) {
+          const res = await featuresApi.getPublicKey(to);
+          peerPub = res?.data?.data?.publicKey || "";
+          if (peerPub) cacheRemotePublicKey(to, peerPub);
+        }
+        if (!peerPub) {
+          dispatch(
+            showSnackbar({
+              severity: "error",
+              message: "E2EE is ON, but contact's device key is unavailable. Disable E2EE or wait for them to open the E2EE tab.",
+            })
+          );
+          return;
+        }
+        const enc = await encryptTextForPeer(from, peerPub, trimmed);
+        if (!enc?.ciphertext) {
+          dispatch(
+            showSnackbar({
+              severity: "error",
+              message: "Could not encrypt message on this device. Message not sent.",
+            })
+          );
+          return;
+        }
+        wireMessage = enc.ciphertext;
+        encrypted = true;
+        encryptionMeta = enc.encryptionMeta;
+      } catch {
+        dispatch(
+          showSnackbar({
+            severity: "error",
+            message: "Unable to fetch contact's E2EE key right now. Message not sent.",
+          })
+        );
+        return;
+      }
+    }
+
+    const isUrl = !encrypted && /^https?:\/\/\S+$/i.test(trimmed);
     const tempId = `temp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     const msgType = replying_to ? "Reply" : isUrl ? "Link" : "Text";
     const replyText = replying_to
-      ? replying_to.message ||
+      ? (String(replying_to.message || "").startsWith("e2ee:")
+          ? "Encrypted message"
+          : replying_to.message) ||
         (replying_to.subtype === "img" || replying_to.subtype === "Media"
           ? "Photo"
           : "Attachment")
       : "";
 
-    // 1. Optimistic UI update: message appears instantly (0ms latency!) on sender's screen
+    // 1. Optimistic UI update: sender sees readable text immediately
     const optimisticMsg = {
       id: tempId,
       temp_id: tempId,
@@ -682,6 +849,8 @@ const Footer = () => {
       subtype: msgType,
       message: trimmed,
       reply: replyText,
+      encrypted,
+      encryptionMeta,
       created_at: new Date().toISOString(),
       incoming: false,
       outgoing: true,
@@ -698,27 +867,41 @@ const Footer = () => {
         conversation_id: room_id,
         message: {
           ...optimisticMsg,
-          text: trimmed,
+          text: encrypted ? "🔒 Encrypted message" : trimmed,
         },
         is_current: true,
       })
     );
 
-    // 2. Emit over socket with temp_id
-    socket.emit("text_message", {
+    // 2. Emit over socket with temp_id (or queue in offline outbox if disconnected)
+    const msgPayload = {
       temp_id: tempId,
       to,
       from,
-      message: trimmed,
+      message: wireMessage,
       conversation_id: room_id,
       type: msgType,
       reply: replyText,
-    });
+      ...(encrypted ? { encrypted: true, encryptionMeta } : {}),
+    };
+    if (socket.connected) {
+      socket.emit("text_message", msgPayload);
+      socket.emit("typing_status", { conversation_id: room_id, to, status: "stopped" });
+    } else {
+      enqueueOutboxEvent("text_message", msgPayload);
+      dispatch(
+        showSnackbar({
+          severity: "info",
+          message: "Offline — message queued and will send on reconnect.",
+        })
+      );
+    }
 
     if (replying_to) {
       dispatch(ClearReplyingTo());
     }
 
+    if (room_id) clearDraft(`direct_${room_id}`);
     setValue("");
     closeAllPopovers();
   };
@@ -1104,7 +1287,24 @@ const Footer = () => {
               placeholder="Write a message..."
               variant="filled"
               value={value}
-              onChange={(e) => setValue(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setValue(next);
+                if (room_id) {
+                  saveDraft(`direct_${room_id}`, next);
+                  if (socket.connected) {
+                    socket.emit("typing_status", {
+                      conversation_id: room_id,
+                      to,
+                      status: next.trim() ? "typing" : "stopped",
+                    });
+                    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+                    typingTimerRef.current = setTimeout(() => {
+                      socket.emit("typing_status", { conversation_id: room_id, to, status: "stopped" });
+                    }, 2200);
+                  }
+                }
+              }}
               onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -1225,6 +1425,29 @@ const Footer = () => {
           </Box>
         )}
 
+        {/* Time Chat Quick Trigger (Send later like 15 min or fixed time) */}
+        {!isRecording && room_id && (
+          <Tooltip title="Time Chat (send later / fixed time)">
+            <IconButton
+              size="small"
+              onClick={() => setOpenTimeChat(true)}
+              sx={{
+                width: { xs: 40, sm: 44 },
+                height: { xs: 40, sm: 44 },
+                flexShrink: 0,
+                bgcolor: alpha(theme.palette.primary.main, 0.1),
+                color: theme.palette.primary.main,
+                borderRadius: 2,
+                "&:hover": {
+                  bgcolor: alpha(theme.palette.primary.main, 0.18),
+                },
+              }}
+            >
+              <Timer size={21} weight="duotone" />
+            </IconButton>
+          </Tooltip>
+        )}
+
         {/* Action Button: Send Voice if recording, Send Text if typed, Mic if empty */}
         <Box
           sx={{
@@ -1289,6 +1512,21 @@ const Footer = () => {
         onCapture={(capturedDataUrl) => {
           setOpenCamera(false);
           setEditorImageSrc(capturedDataUrl);
+        }}
+      />
+
+      {/* ================= TIME CHAT DIALOG ================= */}
+      <TimeChatDialog
+        open={openTimeChat}
+        onClose={() => setOpenTimeChat(false)}
+        scope="direct"
+        conversationId={room_id}
+        toUserId={to}
+        recipientName={current_conversation?.name || "Contact"}
+        initialText={value}
+        onScheduled={() => {
+          if (room_id) clearDraft(`direct_${room_id}`);
+          setValue("");
         }}
       />
 

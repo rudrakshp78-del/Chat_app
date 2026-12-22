@@ -33,7 +33,10 @@ self.addEventListener("notificationclick", (event) => {
         }
         // If no window is open, open a new window
         if (self.clients.openWindow) {
-          return self.clients.openWindow("/app");
+          const targetUrl = conversationId
+            ? `/app?conversationId=${encodeURIComponent(conversationId)}`
+            : "/app";
+          return self.clients.openWindow(targetUrl);
         }
       })
   );

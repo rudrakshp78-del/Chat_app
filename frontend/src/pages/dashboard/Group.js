@@ -6,6 +6,11 @@ import {
   IconButton,
   Divider,
   Button,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
+  TextField,
 } from "@mui/material";
 import React, { useState, useEffect } from "react";
 import {
@@ -14,70 +19,64 @@ import {
   StyledInputBase,
 } from "../../components/Search";
 import { SimpleBarStyle } from "../../components/Scrollbar";
-import { MagnifyingGlass, Plus, Users } from "phosphor-react";
+import { MagnifyingGlass, Plus, Users, Link as LinkIcon } from "phosphor-react";
 import { useTheme } from "@mui/material/styles";
 import { useDispatch } from "react-redux";
 import ChatElement from "../../components/ChatElement";
 import CreateGroup from "../../sections/dashboard/CreateGroup";
+import GroupConversation from "../../components/Group/GroupConversation";
+import useResponsive from "../../hooks/useResponsive";
+import { featuresApi } from "../../utils/featuresApi";
 import {
   FetchAllUsers,
   FetchFriends,
   FetchUsers,
+  showSnackbar,
 } from "../../redux/slices/app";
 import { isFriendPinned } from "../../utils/chatSettingsHelpers";
+import {
+  getGroupsSnapshot,
+  fetchGroupsFromServer,
+} from "../../utils/chatStatesStore";
 import ProfileMenu from "../../layouts/dashboard/ProfileMenu";
-
-const FAKE_GROUP_NAMES = new Set([
-  "alex johnson",
-  "sarah connor",
-  "michael brown",
-  "emma watson",
-  "david miller",
-  "james wilson",
-  "olivia taylor",
-  "daniel anderson",
-]);
-
-const loadRealGroups = () => {
-  try {
-    const raw = JSON.parse(
-      localStorage.getItem("trackon_custom_groups") || "[]"
-    );
-    if (!Array.isArray(raw)) return [];
-    const filtered = raw.filter(
-      (g) =>
-        g &&
-        g.name &&
-        (!FAKE_GROUP_NAMES.has(g.name.trim().toLowerCase()) ||
-          (typeof g.id === "string" && g.id.startsWith("group_")))
-    );
-    if (filtered.length !== raw.length) {
-      localStorage.setItem("trackon_custom_groups", JSON.stringify(filtered));
-    }
-    return filtered;
-  } catch {
-    return [];
-  }
-};
 
 const Group = () => {
   const theme = useTheme();
   const dispatch = useDispatch();
+  const isDesktop = useResponsive("up", "md");
   const [openDialog, setOpenDialog] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [, setPinTick] = useState(0);
-  const [customGroups, setCustomGroups] = useState(loadRealGroups);
+  const [activeGroupId, setActiveGroupId] = useState(null);
+  const [openJoinDialog, setOpenJoinDialog] = useState(false);
+  const [inviteCode, setInviteCode] = useState("");
 
   useEffect(() => {
-    // Pre-fetch real users so Create New Group modal has real members immediately
+    if (!openDialog) return;
+    window.__backHandlers = window.__backHandlers || [];
+    const handler = () => {
+      setOpenDialog(false);
+      return true;
+    };
+    window.__backHandlers.push(handler);
+    return () => {
+      const idx = window.__backHandlers.indexOf(handler);
+      if (idx !== -1) window.__backHandlers.splice(idx, 1);
+    };
+  }, [openDialog]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [, setPinTick] = useState(0);
+  const [customGroups, setCustomGroups] = useState(getGroupsSnapshot);
+
+  useEffect(() => {
+    // Pre-fetch real users & MongoDB groups
     dispatch(FetchAllUsers());
     dispatch(FetchFriends());
     dispatch(FetchUsers());
+    fetchGroupsFromServer();
   }, [dispatch]);
 
   useEffect(() => {
     const syncGroups = () => {
-      setCustomGroups(loadRealGroups());
+      setCustomGroups([...getGroupsSnapshot()]);
     };
     const syncPins = () => {
       setPinTick((t) => t + 1);
@@ -107,10 +106,25 @@ const Group = () => {
     (el) => !el.pinned && !isFriendPinned(el.id)
   );
 
+  const handleJoinByInvite = async () => {
+    if (!inviteCode.trim()) return;
+    try {
+      const res = await featuresApi.joinGroupByInvite(inviteCode.trim());
+      await fetchGroupsFromServer();
+      setOpenJoinDialog(false);
+      setInviteCode("");
+      if (res.data?.data?._id) setActiveGroupId(res.data.data._id);
+      dispatch(showSnackbar({ severity: "success", message: "Joined group!" }));
+    } catch (err) {
+      dispatch(showSnackbar({ severity: "error", message: err?.message || "Invalid invite code" }));
+    }
+  };
+
   return (
     <>
-      <Stack direction="row" sx={{ width: "100%", height: "100%" }}>
+      <Stack direction="row" sx={{ width: "100%", height: "100%", minHeight: 0 }}>
         {/* left */}
+        {(!activeGroupId || isDesktop) && (
         <Box
           sx={{
             height: "100%",
@@ -119,6 +133,7 @@ const Group = () => {
                 ? "#F8FAFF"
                 : theme.palette.background.paper,
             width: { xs: "100%", md: 320 },
+            minWidth: { md: 320 },
             boxShadow: { xs: "none", md: "0px 0px 2px rgba(0, 0, 0, 0.25)" },
             display: "flex",
             flexDirection: "column",
@@ -172,10 +187,27 @@ const Group = () => {
                 <Plus style={{ color: theme.palette.primary.main }} />
               </IconButton>
             </Stack>
+            <Button
+              size="small"
+              variant="outlined"
+              startIcon={<LinkIcon size={15} />}
+              onClick={() => setOpenJoinDialog(true)}
+              sx={{ textTransform: "none", borderRadius: 1.5 }}
+            >
+              Join Group with Invite Code
+            </Button>
             <Divider />
             <Stack
               spacing={3}
-              sx={{ flexGrow: 1, overflowY: "auto", height: "100%" }}
+              sx={{
+                flexGrow: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                overflowX: "hidden",
+                height: "100%",
+                touchAction: "pan-y",
+                overscrollBehaviorY: "contain",
+              }}
             >
               <SimpleBarStyle timeout={500} clickOnTrack={false}>
                 {allGroups.length === 0 ? (
@@ -214,7 +246,9 @@ const Group = () => {
                           Pinned
                         </Typography>
                         {pinnedGroups.map((el) => (
-                          <ChatElement key={el.id} {...el} />
+                          <Box key={el.id} onClick={() => setActiveGroupId(el.id || el._id)}>
+                            <ChatElement {...el} isGroup />
+                          </Box>
                         ))}
                       </>
                     )}
@@ -226,7 +260,9 @@ const Group = () => {
                       All Groups
                     </Typography>
                     {unpinnedGroups.map((el) => (
-                      <ChatElement key={el.id} {...el} />
+                      <Box key={el.id} onClick={() => setActiveGroupId(el.id || el._id)}>
+                        <ChatElement {...el} isGroup />
+                      </Box>
                     ))}
                   </Stack>
                 )}
@@ -234,10 +270,53 @@ const Group = () => {
             </Stack>
           </Stack>
         </Box>
+        )}
+
+        {/* RIGHT - GROUP CONVERSATION */}
+        {(activeGroupId || isDesktop) && (
+          <Box sx={{ flex: 1, minWidth: 0, height: "100%", minHeight: 0 }}>
+            {activeGroupId ? (
+              <GroupConversation
+                groupId={activeGroupId}
+                onBack={() => setActiveGroupId(null)}
+                onGroupDeleted={() => fetchGroupsFromServer()}
+              />
+            ) : (
+              <Stack alignItems="center" justifyContent="center" sx={{ height: "100%", p: 3 }} spacing={1.5}>
+                <Users size={56} color={theme.palette.primary.main} style={{ opacity: 0.6 }} />
+                <Typography variant="h6" fontWeight={700}>Select a group to start chatting</Typography>
+                <Typography variant="body2" color="text.secondary" textAlign="center" maxWidth={340}>
+                  Real-time messaging, polls, @mentions, admin roles, invite links, and group calls are now live.
+                </Typography>
+              </Stack>
+            )}
+          </Box>
+        )}
       </Stack>
       {openDialog && (
         <CreateGroup open={openDialog} handleClose={handleCloseDailog} />
       )}
+      <Dialog open={openJoinDialog} onClose={() => setOpenJoinDialog(false)} fullWidth maxWidth="xs">
+        <DialogTitle>Join Group via Invite Code</DialogTitle>
+        <DialogContent>
+          <TextField
+            autoFocus
+            fullWidth
+            size="small"
+            label="Invite Code"
+            placeholder="Paste invite code..."
+            value={inviteCode}
+            onChange={(e) => setInviteCode(e.target.value)}
+            sx={{ mt: 1 }}
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOpenJoinDialog(false)}>Cancel</Button>
+          <Button variant="contained" onClick={handleJoinByInvite} disabled={!inviteCode.trim()}>
+            Join Group
+          </Button>
+        </DialogActions>
+      </Dialog>
     </>
   );
 };

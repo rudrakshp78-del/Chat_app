@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <link rel="icon" href="%PUBLIC_URL%/favicon.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#000000" />
+    <meta name="theme-color" content="#161C24" />
     <meta
       name="description"
       content="Web site created using create-react-app"
@@ -39,6 +39,10 @@
       *, *::before, *::after {
         box-sizing: border-box;
       }
+      html {
+        background-color: #161C24;
+        color: #FFFFFF;
+      }
       html, body, #root {
         width: 100%;
         height: 100%;
@@ -51,6 +55,18 @@
     </style>
     <script>
       (function() {
+        try {
+          var raw = window.localStorage.getItem('settings');
+          var parsed = raw ? JSON.parse(raw) : null;
+          var isLight = parsed && parsed.themeMode === 'light';
+          var bg = isLight ? '#FFFFFF' : '#161C24';
+          var fg = isLight ? '#212B36' : '#FFFFFF';
+          var bar = isLight ? '#F8FAFF' : '#161C24';
+          document.documentElement.style.backgroundColor = bg;
+          document.documentElement.style.color = fg;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', bar);
+        } catch(e) {}
         function checkBridgeInsets() {
           try {
             if (window.AndroidThemeBridge && typeof window.AndroidThemeBridge.getSafeTop === 'function') {

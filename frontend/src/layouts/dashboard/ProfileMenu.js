@@ -11,18 +11,20 @@ import {
 } from "@mui/material";
 import { useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
-import { User, Gear, SignOut, Moon, Sun } from "phosphor-react";
+import { User, Gear, SignOut, Moon, Sun, Laptop } from "phosphor-react";
 import getAvatarUrl from "../../utils/getAvatarUrl";
 import useSettings from "../../hooks/useSettings";
 import LogoutDialog from "../../components/LogoutDialog";
+import LinkedDevicesDialog from "../../sections/dashboard/settings/LinkedDevicesDialog";
 
 const ProfileMenu = () => {
-  const { user } = useSelector((state) => state.app);
+  const user = useSelector((state) => state.app.user);
   const { onToggleMode, themeMode } = useSettings();
   const navigate = useNavigate();
 
   const [anchorEl, setAnchorEl] = useState(null);
   const [openLogout, setOpenLogout] = useState(false);
+  const [openLinkedDevices, setOpenLinkedDevices] = useState(false);
   const openMenu = Boolean(anchorEl);
 
   const handleClick = (event) => {
@@ -132,6 +134,21 @@ const ProfileMenu = () => {
 
           <MenuItem
             onClick={() => {
+              handleClose();
+              setOpenLinkedDevices(true);
+            }}
+            sx={{ borderRadius: 1.5, py: 1 }}
+          >
+            <Stack direction="row" alignItems="center" spacing={1.5} width="100%">
+              <Laptop size={18} />
+              <Typography variant="body2" fontWeight={500}>
+                Linked Devices
+              </Typography>
+            </Stack>
+          </MenuItem>
+
+          <MenuItem
+            onClick={() => {
               onToggleMode();
               handleClose();
             }}
@@ -175,6 +192,12 @@ const ProfileMenu = () => {
         open={openLogout}
         handleClose={() => setOpenLogout(false)}
       />
+      {openLinkedDevices && (
+        <LinkedDevicesDialog
+          open={openLinkedDevices}
+          handleClose={() => setOpenLinkedDevices(false)}
+        />
+      )}
     </>
   );
 };

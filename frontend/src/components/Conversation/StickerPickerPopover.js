@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Box,
+  Button,
   IconButton,
   Paper,
   Stack,
@@ -9,7 +10,9 @@ import {
   Typography,
 } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
-import { X } from "phosphor-react";
+import { Plus, X } from "phosphor-react";
+import { featuresApi } from "../../utils/featuresApi";
+import StickerMakerDialog from "./StickerMakerDialog";
 
 const STICKER_PACKS = [
   {
@@ -101,9 +104,20 @@ export function renderStickerToDataUrl(sticker) {
 const StickerPickerPopover = ({ open, onClose, onSelectSticker }) => {
   const theme = useTheme();
   const [tab, setTab] = useState(0);
+  const [customStickers, setCustomStickers] = useState([]);
+  const [makerOpen, setMakerOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    featuresApi
+      .getStickers()
+      .then((res) => setCustomStickers(res.data?.data || []))
+      .catch(() => {});
+  }, [open]);
 
   if (!open) return null;
 
+  const isCustomTab = tab === STICKER_PACKS.length;
   const activePack = STICKER_PACKS[tab] || STICKER_PACKS[0];
 
   return (
@@ -154,6 +168,10 @@ const StickerPickerPopover = ({ open, onClose, onSelectSticker }) => {
             sx={{ minHeight: 36, py: 0.5, px: 1.5, fontSize: "0.75rem" }}
           />
         ))}
+        <Tab
+          label="⭐ My Stickers"
+          sx={{ minHeight: 36, py: 0.5, px: 1.5, fontSize: "0.75rem" }}
+        />
       </Tabs>
 
       <Box
@@ -166,7 +184,37 @@ const StickerPickerPopover = ({ open, onClose, onSelectSticker }) => {
           gap: 1.2,
         }}
       >
-        {activePack.items.map((st, idx) => (
+        {isCustomTab ? (
+          <>
+            <Button
+              variant="outlined"
+              startIcon={<Plus size={16} />}
+              onClick={() => setMakerOpen(true)}
+              sx={{ gridColumn: "span 2", textTransform: "none", borderRadius: 2 }}
+            >
+              Create Custom Sticker from Photo
+            </Button>
+            {customStickers.map((cs) => (
+              <Box
+                key={cs._id}
+                onClick={() => {
+                  onSelectSticker({ dataUrl: cs.dataUrl, label: cs.name || "Sticker" });
+                  onClose();
+                }}
+                sx={{
+                  p: 1,
+                  borderRadius: 2,
+                  border: `1px solid ${theme.palette.divider}`,
+                  textAlign: "center",
+                  cursor: "pointer",
+                }}
+              >
+                <img src={cs.dataUrl} alt={cs.name} style={{ width: 72, height: 72, objectFit: "contain" }} />
+                <Typography variant="caption" display="block" noWrap>{cs.name}</Typography>
+              </Box>
+            ))}
+          </>
+        ) : activePack.items.map((st, idx) => (
           <Box
             key={idx}
             onClick={() => {
@@ -209,6 +257,11 @@ const StickerPickerPopover = ({ open, onClose, onSelectSticker }) => {
           </Box>
         ))}
       </Box>
+      <StickerMakerDialog
+        open={makerOpen}
+        onClose={() => setMakerOpen(false)}
+        onCreated={(s) => s && setCustomStickers((prev) => [s, ...prev])}
+      />
     </Paper>
   );
 };

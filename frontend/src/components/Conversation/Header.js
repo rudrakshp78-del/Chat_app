@@ -30,6 +30,7 @@ import { useTheme } from "@mui/material/styles";
 import {
   CaretDown,
   CaretLeft,
+  ClockCounterClockwise,
   MagnifyingGlass,
   Phone,
   VideoCamera,
@@ -75,6 +76,7 @@ import {
   setChatRetentionMode,
   getRetentionInfo,
   getFriendNickname,
+  setChatClearedTimestamp,
 } from "../../utils/chatSettingsHelpers";
 import {
   ChatRetentionDialog,
@@ -155,8 +157,10 @@ const Header = () => {
 
   React.useEffect(() => {
     const handleMuteChange = (e) => {
-      if (e.detail?.conversation_id?.toString() === activeConvId?.toString()) {
-        setIsMuted(e.detail.isMuted);
+      if (e.detail?.bulk) {
+        setIsMuted(isConversationMuted(activeConvId));
+      } else if (e.detail?.conversation_id?.toString() === activeConvId?.toString()) {
+        setIsMuted(Boolean(e.detail.isMuted));
       }
     };
     const handleRetentionChange = (e) => {
@@ -234,7 +238,7 @@ const Header = () => {
     dispatch(
       showSnackbar({
         severity: "success",
-        message: `${info.badge} Chat with ${displayName} set to: ${info.label}`,
+        message: `${info.badge} - Chat with ${displayName} updated`,
       })
     );
   };
@@ -273,6 +277,7 @@ const Header = () => {
   const handleConfirmClearChat = () => {
     const convId = room_id || current_conversation?.id || current_conversation?._id;
     if (!convId) return;
+    setChatClearedTimestamp(convId, current_user_id);
     socket.emit("clear_chat", {
       conversation_id: convId,
       user_id: current_user_id,
@@ -290,6 +295,7 @@ const Header = () => {
   const handleConfirmDeleteChat = () => {
     const convId = room_id || current_conversation?.id || current_conversation?._id;
     if (!convId) return;
+    setChatClearedTimestamp(convId, current_user_id);
     socket.emit("delete_chat", {
       conversation_id: convId,
       user_id: current_user_id,
@@ -378,6 +384,16 @@ const Header = () => {
     dispatch(UpdateSidebarType("CONTACT"));
     dispatch(ToggleSidebar());
     setConversationMenuAnchorEl(null);
+  };
+
+  const { sideBar } = useSelector((state) => state.app);
+
+  const handleOpenCallHistory = () => {
+    handleCloseConversationMenu();
+    dispatch(UpdateSidebarType("CALL_HISTORY"));
+    if (!sideBar?.open) {
+      dispatch(ToggleSidebar());
+    }
   };
 
   // Search match count
@@ -510,7 +526,7 @@ const Header = () => {
                     fontSize: 11,
                   }}
                 >
-                  • {retentionInfo.badge} {retentionInfo.shortLabel}
+                  • {retentionInfo.badge}
                 </Typography>
               )}
               {isMuted && (
@@ -716,6 +732,14 @@ const Header = () => {
             >
               <User size={18} />
               <Typography variant="body2">Contact info</Typography>
+            </MenuItem>
+
+            <MenuItem
+              onClick={handleOpenCallHistory}
+              sx={{ display: "flex", gap: 1.5 }}
+            >
+              <ClockCounterClockwise size={18} />
+              <Typography variant="body2">Call History (Voice & Video)</Typography>
             </MenuItem>
 
             <MenuItem

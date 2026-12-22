@@ -18,17 +18,22 @@ import {
   VideoCamera,
   VideoCameraSlash,
   PhoneDisconnect,
+  PictureInPicture,
 } from "phosphor-react";
 import { useDispatch, useSelector } from "react-redux";
 import { socket } from "../../../socket";
 import { ResetVideoCallQueue } from "../../../redux/slices/videoCall";
-import { showSnackbar } from "../../../redux/slices/app";
+import { FetchCallLogs, showSnackbar } from "../../../redux/slices/app";
+import { getSavedToken, isTokenExpiredOrNear, setSession } from "../../../utils/jwt";
+import { refreshTokenNow } from "../../../utils/axios";
+import { BASE_URL } from "../../../config";
 import getAvatarUrl, { DEFAULT_USER_AVATAR } from "../../../utils/getAvatarUrl";
 import {
-  ICE_SERVERS,
+  getEffectiveIceServers,
   formatCallDuration,
   resolveCallParticipants,
 } from "../../../utils/webrtcConfig";
+import { stopIncomingCallRingtone } from "../../../utils/notification";
 
 const Transition = React.forwardRef(function Transition(props, ref) {
   return <Slide direction="up" ref={ref} {...props} />;
@@ -53,6 +58,7 @@ const CallDialog = ({ open, handleClose }) => {
   const makingOfferRef = useRef(false);
   const offerReceivedRef = useRef(false);
   const isCleaningUpRef = useRef(false);
+  const isConnectedRef = useRef(false);
   const peerReadyIntervalRef = useRef(null);
   const callTimerRef = useRef(null);
   const durationIntervalRef = useRef(null);
@@ -80,6 +86,57 @@ const CallDialog = ({ open, handleClose }) => {
     ? "Caller"
     : "Friend";
   const otherUserAvatar = otherUser?.avatar;
+
+  const [isPipMode, setIsPipMode] = useState(false);
+
+  // Notify Android native bridge of active video call session & manage PiP lifecycle
+  useEffect(() => {
+    if (open && roomID) {
+      if (typeof window !== "undefined") {
+        window.__activeCallSession = {
+          roomID: String(roomID),
+          type: "video",
+          active: true,
+        };
+      }
+      if (incoming) {
+        stopIncomingCallRingtone(true);
+      }
+      try {
+        window.AndroidNotificationBridge?.startCallSession(true, roomID, otherUserName);
+      } catch (e) {}
+    }
+    return () => {
+      if (typeof window !== "undefined" && window.__activeCallSession?.roomID === String(roomID)) {
+        window.__activeCallSession = null;
+      }
+      try {
+        window.AndroidNotificationBridge?.endCallSession();
+      } catch (e) {}
+    };
+  }, [open, roomID, otherUserName, incoming]);
+
+  // Listen for Picture-in-Picture mode changes from Android native activity
+  useEffect(() => {
+    const handlePipChange = (e) => {
+      const inPip = !!e?.detail?.isInPip;
+      setIsPipMode(inPip);
+    };
+    window.addEventListener("pip_mode_changed", handlePipChange);
+    return () => {
+      window.removeEventListener("pip_mode_changed", handlePipChange);
+    };
+  }, []);
+
+  const handleEnterPip = () => {
+    try {
+      if (window.AndroidNotificationBridge?.enterPipMode) {
+        window.AndroidNotificationBridge.enterPipMode();
+      }
+    } catch (e) {
+      console.warn("Manual enterPipMode error:", e);
+    }
+  };
 
   // Send WebRTC signal over both dedicated event and compatible call event
   const sendSignal = useCallback(
@@ -147,6 +204,10 @@ const CallDialog = ({ open, handleClose }) => {
     remoteStreamRef.current = null;
 
     if (pcRef.current) {
+      if (typeof window !== "undefined" && window.__activePeerConnection === pcRef.current) {
+        window.__activePeerConnection = null;
+        window.__activeLocalCameraTrack = null;
+      }
       try {
         pcRef.current.onicecandidate = null;
         pcRef.current.ontrack = null;
@@ -176,6 +237,7 @@ const CallDialog = ({ open, handleClose }) => {
             streamID: remoteUserID,
             to: remoteUserID,
             from: myUserID,
+            cancelledByCaller: !incoming && !isConnectedRef.current,
           });
           socket?.emit("webrtc_call_ended", {
             roomID,
@@ -183,10 +245,26 @@ const CallDialog = ({ open, handleClose }) => {
             to: remoteUserID,
             from: myUserID,
             callType: "video",
+            cancelledByCaller: !incoming && !isConnectedRef.current,
           });
         } catch (e) {
           console.warn("Socket emit error on end video call:", e);
         }
+      }
+
+      if (roomID && typeof window !== "undefined") {
+        setTimeout(() => {
+          dispatch(FetchCallLogs());
+          window.dispatchEvent(
+            new CustomEvent("call_history_updated", {
+              detail: {
+                call_id: roomID,
+                callType: "video",
+                remoteUserID,
+              },
+            })
+          );
+        }, 450);
       }
 
       cleanupMediaAndPeer();
@@ -201,6 +279,7 @@ const CallDialog = ({ open, handleClose }) => {
       call_details,
       remoteUserID,
       myUserID,
+      incoming,
       cleanupMediaAndPeer,
       dispatch,
       handleClose,
@@ -255,16 +334,56 @@ const CallDialog = ({ open, handleClose }) => {
   }, [hasRemoteStream, remoteVideoOff]);
 
   useEffect(() => {
-    if (!open || !roomID || !myUserID) return;
+    if (!open || !roomID || !myUserID) {
+      if (open && (!roomID || !myUserID)) {
+        console.warn("Video CallDialog missing roomID or myUserID", { roomID, myUserID });
+      }
+      return;
+    }
 
     isCleaningUpRef.current = false;
+    isConnectedRef.current = false;
     processedSignalsRef.current.clear();
 
-    // Join call signaling room
-    socket?.emit("webrtc_join_room", { roomID, userID: myUserID });
-
-    const pc = new RTCPeerConnection(ICE_SERVERS);
+    let pc;
+    try {
+      pc = new RTCPeerConnection(getEffectiveIceServers());
+    } catch (rtcErr) {
+      console.error("Failed to create video RTCPeerConnection:", rtcErr);
+      endCallSession(false);
+      return;
+    }
     pcRef.current = pc;
+    if (typeof window !== "undefined") {
+      window.__activePeerConnection = pc;
+    }
+
+    const onEndActiveCall = () => endCallSession(true);
+    window.addEventListener("end_active_call", onEndActiveCall);
+    let iceDisconnectTimer = null;
+    let resumeVideoHandler = null;
+
+    // Join call signaling room and re-sync if socket reconnects mid-call
+    const joinCallRoom = () => {
+      if (!socket?.connected) return;
+      socket.emit("webrtc_join_room", { roomID, userID: myUserID });
+      if (incoming && remoteUserID) {
+        socket.emit("video_call_accepted", {
+          roomID,
+          call_id: roomID,
+          streamID: remoteUserID,
+          to: remoteUserID,
+          userID: myUserID,
+        });
+      }
+    };
+
+    if (socket?.connected) {
+      joinCallRoom();
+    } else if (socket) {
+      socket.connect();
+    }
+    socket?.on("connect", joinCallRoom);
 
     const flushIceQueue = async () => {
       if (!pcRef.current || !pcRef.current.remoteDescription) return;
@@ -295,7 +414,9 @@ const CallDialog = ({ open, handleClose }) => {
             }
             document.removeEventListener("click", resumeVideo);
             document.removeEventListener("touchstart", resumeVideo);
+            resumeVideoHandler = null;
           };
+          resumeVideoHandler = resumeVideo;
           document.addEventListener("click", resumeVideo, { once: true });
           document.addEventListener("touchstart", resumeVideo, { once: true });
         });
@@ -303,6 +424,7 @@ const CallDialog = ({ open, handleClose }) => {
     };
 
     const markCallConnected = () => {
+      isConnectedRef.current = true;
       if (callTimerRef.current) {
         clearTimeout(callTimerRef.current);
         callTimerRef.current = null;
@@ -355,8 +477,23 @@ const CallDialog = ({ open, handleClose }) => {
       const state = pc.iceConnectionState;
       console.log("Video ICE state:", state);
       if (state === "connected" || state === "completed") {
+        if (iceDisconnectTimer) {
+          clearTimeout(iceDisconnectTimer);
+          iceDisconnectTimer = null;
+        }
         markCallConnected();
+      } else if (state === "disconnected" && !incoming) {
+        if (iceDisconnectTimer) clearTimeout(iceDisconnectTimer);
+        iceDisconnectTimer = setTimeout(() => {
+          if (pcRef.current && pcRef.current.iceConnectionState === "disconnected") {
+            createAndSendOffer(true);
+          }
+        }, 4000);
       } else if (state === "failed" && !incoming) {
+        if (iceDisconnectTimer) {
+          clearTimeout(iceDisconnectTimer);
+          iceDisconnectTimer = null;
+        }
         createAndSendOffer(true);
       }
     };
@@ -410,6 +547,9 @@ const CallDialog = ({ open, handleClose }) => {
 
       if (stream) {
         localStreamRef.current = stream;
+        if (typeof window !== "undefined") {
+          window.__activeLocalCameraTrack = stream.getVideoTracks()?.[0] || null;
+        }
         if (localVideoRef.current && stream.getVideoTracks().length > 0) {
           localVideoRef.current.srcObject = stream;
           localVideoRef.current.muted = true;
@@ -613,7 +753,7 @@ const CallDialog = ({ open, handleClose }) => {
           call_id: roomID,
         });
         endCallSession(false);
-      }, 30 * 1000);
+      }, 35 * 1000);
     } else {
       setCallStatus("Connecting...");
       localStreamPromiseRef.current.finally(() => {
@@ -631,6 +771,13 @@ const CallDialog = ({ open, handleClose }) => {
     }
 
     return () => {
+      if (iceDisconnectTimer) clearTimeout(iceDisconnectTimer);
+      if (resumeVideoHandler) {
+        document.removeEventListener("click", resumeVideoHandler);
+        document.removeEventListener("touchstart", resumeVideoHandler);
+      }
+      window.removeEventListener("end_active_call", onEndActiveCall);
+      socket?.off("connect", joinCallRoom);
       socket?.off("webrtc_signal", handleWebRTCSignal);
       socket?.off("video_call_accepted", onVideoCallAccepted);
       socket?.off("video_call_denied", onRemoteCallEnded);
@@ -641,6 +788,32 @@ const CallDialog = ({ open, handleClose }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, roomID, myUserID]);
 
+  
+  // Proactive JWT token renewal during active video calls (prevents token expiry breaking calls)
+  useEffect(() => {
+    if (!open) return undefined;
+    const callTokenCheckInterval = setInterval(async () => {
+      try {
+        const currentToken = getSavedToken();
+        if (currentToken && isTokenExpiredOrNear(currentToken, 300)) {
+          const freshToken = await refreshTokenNow();
+          if (freshToken) {
+            setSession(freshToken);
+            if (typeof window !== "undefined" && window.AndroidNotificationBridge?.setLoggedInUser) {
+              window.AndroidNotificationBridge.setLoggedInUser(user_id, freshToken, BASE_URL);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("Video call token refresh check warning:", err);
+      }
+    }, 120000);
+
+    return () => {
+      clearInterval(callTokenCheckInterval);
+    };
+  }, [open, user_id]);
+
   return (
     <Dialog
       open={open}
@@ -649,51 +822,178 @@ const CallDialog = ({ open, handleClose }) => {
       onClose={handleDisconnect}
       aria-describedby="alert-dialog-slide-description"
       sx={{
-        "& .MuiDialog-paper": {
-          m: { xs: 1.5, sm: 2 },
-          maxWidth: 680,
-          width: "100%",
-        },
+        "& .MuiDialog-paper": isPipMode
+          ? {
+              m: "0 !important",
+              p: "0 !important",
+              width: "100vw !important",
+              height: "100vh !important",
+              maxWidth: "100vw !important",
+              maxHeight: "100vh !important",
+              borderRadius: "0 !important",
+              backgroundColor: "#000000 !important",
+              overflow: "hidden !important",
+              position: "fixed",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+            }
+          : {
+              m: { xs: 1.5, sm: 2 },
+              maxWidth: 680,
+              width: "100%",
+            },
       }}
     >
-      <DialogContent>
-        <Stack spacing={2} alignItems="center">
-          <Stack alignItems="center" spacing={0.5}>
-            <Typography variant="overline" color="text.secondary">
-              {callStatus}
-            </Typography>
-            {callDuration > 0 && (
-              <Typography variant="subtitle2" color="primary.main">
-                {formatCallDuration(callDuration)}
+      <DialogContent
+        sx={
+          isPipMode
+            ? {
+                p: "0 !important",
+                m: "0 !important",
+                width: "100% !important",
+                height: "100% !important",
+                position: "relative !important",
+                overflow: "hidden !important",
+                backgroundColor: "#000000 !important",
+              }
+            : {}
+        }
+      >
+        <Stack
+          spacing={isPipMode ? 0 : 2}
+          alignItems="center"
+          sx={
+            isPipMode
+              ? {
+                  width: "100%",
+                  height: "100%",
+                  position: "relative",
+                  overflow: "hidden",
+                }
+              : {}
+          }
+        >
+          {/* Header in normal mode */}
+          {!isPipMode && (
+            <Stack
+              direction="row"
+              justifyContent="space-between"
+              alignItems="center"
+              sx={{ width: "100%", px: 0.5 }}
+            >
+              <Stack spacing={0.5}>
+                <Typography variant="overline" color="text.secondary">
+                  {callStatus}
+                </Typography>
+                {callDuration > 0 && (
+                  <Typography variant="subtitle2" color="primary.main">
+                    {formatCallDuration(callDuration)}
+                  </Typography>
+                )}
+              </Stack>
+              <IconButton
+                onClick={handleEnterPip}
+                size="small"
+                title="Picture-in-Picture (Multitask with other apps)"
+                sx={{
+                  border: "1px solid",
+                  borderColor: "divider",
+                  color: "primary.main",
+                }}
+              >
+                <PictureInPicture size={20} />
+              </IconButton>
+            </Stack>
+          )}
+
+          {/* Floating pill in PiP mode */}
+          {isPipMode && (
+            <Stack
+              direction="row"
+              alignItems="center"
+              spacing={1}
+              sx={{
+                position: "absolute",
+                top: 8,
+                left: 8,
+                zIndex: 20,
+                px: 1,
+                py: 0.3,
+                borderRadius: 1,
+                backgroundColor: "rgba(0,0,0,0.65)",
+                backdropFilter: "blur(4px)",
+              }}
+            >
+              <Typography variant="caption" sx={{ color: "#fff", fontWeight: 600 }}>
+                {otherUserName}
               </Typography>
-            )}
-          </Stack>
+              {callDuration > 0 && (
+                <Typography variant="caption" sx={{ color: "#00A884", fontWeight: 600 }}>
+                  {formatCallDuration(callDuration)}
+                </Typography>
+              )}
+            </Stack>
+          )}
 
           <Stack
-            direction={{ xs: "column", sm: "row" }}
-            spacing={{ xs: 2, sm: 3 }}
+            direction={isPipMode ? "column" : { xs: "column", sm: "row" }}
+            spacing={isPipMode ? 0 : { xs: 2, sm: 3 }}
             alignItems="center"
             justifyContent="center"
-            sx={{ width: "100%" }}
+            sx={
+              isPipMode
+                ? {
+                    width: "100%",
+                    height: "100%",
+                    position: "relative",
+                    overflow: "hidden",
+                  }
+                : { width: "100%" }
+            }
           >
             {/* Remote Video */}
             <Stack
               alignItems="center"
-              spacing={1}
-              sx={{ width: { xs: "100%", sm: "50%" } }}
+              spacing={isPipMode ? 0 : 1}
+              sx={
+                isPipMode
+                  ? {
+                      position: "absolute",
+                      inset: 0,
+                      width: "100%",
+                      height: "100%",
+                      zIndex: 1,
+                    }
+                  : { width: { xs: "100%", sm: "50%" } }
+              }
             >
               <Box
-                sx={{
-                  position: "relative",
-                  width: "100%",
-                  aspectRatio: "4/3",
-                  borderRadius: 2,
-                  overflow: "hidden",
-                  backgroundColor: "#161C24",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
+                sx={
+                  isPipMode
+                    ? {
+                        position: "absolute",
+                        inset: 0,
+                        width: "100%",
+                        height: "100%",
+                        backgroundColor: "#161C24",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }
+                    : {
+                        position: "relative",
+                        width: "100%",
+                        aspectRatio: "4/3",
+                        borderRadius: 2,
+                        overflow: "hidden",
+                        backgroundColor: "#161C24",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }
+                }
               >
                 <video
                   ref={remoteVideoRef}
@@ -711,7 +1011,7 @@ const CallDialog = ({ open, handleClose }) => {
                 {(!hasRemoteStream || remoteVideoOff) && (
                   <Stack alignItems="center" spacing={1}>
                     <Avatar
-                      sx={{ width: 64, height: 64 }}
+                      sx={{ width: isPipMode ? 48 : 64, height: isPipMode ? 48 : 64 }}
                       src={getAvatarUrl(otherUserAvatar, otherUserName)}
                       imgProps={{
                         onError: (e) => {
@@ -727,38 +1027,67 @@ const CallDialog = ({ open, handleClose }) => {
                   </Stack>
                 )}
               </Box>
-              <Stack direction="row" spacing={1} alignItems="center">
-                <Typography variant="subtitle2">{otherUserName}</Typography>
-                {remoteMuted && (
-                  <Chip
-                    size="small"
-                    color="error"
-                    variant="outlined"
-                    label="Muted"
-                    sx={{ height: 20, fontSize: 10 }}
-                  />
-                )}
-              </Stack>
+              {!isPipMode && (
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <Typography variant="subtitle2">{otherUserName}</Typography>
+                  {remoteMuted && (
+                    <Chip
+                      size="small"
+                      color="error"
+                      variant="outlined"
+                      label="Muted"
+                      sx={{ height: 20, fontSize: 10 }}
+                    />
+                  )}
+                </Stack>
+              )}
             </Stack>
 
             {/* Local Video */}
             <Stack
               alignItems="center"
-              spacing={1}
-              sx={{ width: { xs: "100%", sm: "50%" } }}
+              spacing={isPipMode ? 0 : 1}
+              sx={
+                isPipMode
+                  ? {
+                      position: "absolute",
+                      bottom: 12,
+                      right: 12,
+                      width: "32%",
+                      aspectRatio: "3/4",
+                      zIndex: 10,
+                    }
+                  : { width: { xs: "100%", sm: "50%" } }
+              }
             >
               <Box
-                sx={{
-                  position: "relative",
-                  width: "100%",
-                  aspectRatio: "4/3",
-                  borderRadius: 2,
-                  overflow: "hidden",
-                  backgroundColor: "#161C24",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
+                sx={
+                  isPipMode
+                    ? {
+                        position: "relative",
+                        width: "100%",
+                        height: "100%",
+                        borderRadius: 1.5,
+                        overflow: "hidden",
+                        backgroundColor: "#161C24",
+                        border: "1.5px solid rgba(255,255,255,0.75)",
+                        boxShadow: "0 4px 12px rgba(0,0,0,0.6)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }
+                    : {
+                        position: "relative",
+                        width: "100%",
+                        aspectRatio: "4/3",
+                        borderRadius: 2,
+                        overflow: "hidden",
+                        backgroundColor: "#161C24",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }
+                }
               >
                 <video
                   ref={localVideoRef}
@@ -777,7 +1106,7 @@ const CallDialog = ({ open, handleClose }) => {
                 {isVideoOff && (
                   <Stack alignItems="center" spacing={1}>
                     <Avatar
-                      sx={{ width: 64, height: 64 }}
+                      sx={{ width: isPipMode ? 28 : 64, height: isPipMode ? 28 : 64 }}
                       src={getAvatarUrl(user?.avatar, user?.firstName)}
                       imgProps={{
                         onError: (e) => {
@@ -787,67 +1116,75 @@ const CallDialog = ({ open, handleClose }) => {
                     >
                       {(user?.firstName || "Y")[0]}
                     </Avatar>
-                    <Typography variant="caption" sx={{ color: "grey.400" }}>
-                      Camera Off
-                    </Typography>
+                    {!isPipMode && (
+                      <Typography variant="caption" sx={{ color: "grey.400" }}>
+                        Camera Off
+                      </Typography>
+                    )}
                   </Stack>
                 )}
               </Box>
-              <Stack direction="row" spacing={1} alignItems="center">
-                <Typography variant="subtitle2">You</Typography>
-                {isMuted && (
-                  <Chip
-                    size="small"
-                    color="error"
-                    variant="outlined"
-                    label="Muted"
-                    sx={{ height: 20, fontSize: 10 }}
-                  />
-                )}
-              </Stack>
+              {!isPipMode && (
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <Typography variant="subtitle2">You</Typography>
+                  {isMuted && (
+                    <Chip
+                      size="small"
+                      color="error"
+                      variant="outlined"
+                      label="Muted"
+                      sx={{ height: 20, fontSize: 10 }}
+                    />
+                  )}
+                </Stack>
+              )}
             </Stack>
           </Stack>
 
           {/* Call Controls */}
-          <Stack direction="row" spacing={2} alignItems="center" pt={1}>
-            <IconButton
-              onClick={handleToggleMute}
-              color={isMuted ? "error" : "primary"}
-              sx={{ border: "1px solid", borderColor: "divider" }}
-              title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
-            >
-              {isMuted ? (
-                <MicrophoneSlash size={22} />
-              ) : (
-                <Microphone size={22} />
-              )}
-            </IconButton>
+          {!isPipMode && (
+            <Stack direction="row" spacing={2} alignItems="center" pt={1}>
+              <IconButton
+                onClick={handleToggleMute}
+                color={isMuted ? "error" : "primary"}
+                sx={{ border: "1px solid", borderColor: "divider" }}
+                title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
+              >
+                {isMuted ? (
+                  <MicrophoneSlash size={22} />
+                ) : (
+                  <Microphone size={22} />
+                )}
+              </IconButton>
 
-            <IconButton
-              onClick={handleToggleVideo}
-              color={isVideoOff ? "error" : "primary"}
-              sx={{ border: "1px solid", borderColor: "divider" }}
-              title={isVideoOff ? "Turn Camera On" : "Turn Camera Off"}
-            >
-              {isVideoOff ? (
-                <VideoCameraSlash size={22} />
-              ) : (
-                <VideoCamera size={22} />
-              )}
-            </IconButton>
-          </Stack>
+              <IconButton
+                onClick={handleToggleVideo}
+                color={isVideoOff ? "error" : "primary"}
+                sx={{ border: "1px solid", borderColor: "divider" }}
+                title={isVideoOff ? "Turn Camera On" : "Turn Camera Off"}
+              >
+                {isVideoOff ? (
+                  <VideoCameraSlash size={22} />
+                ) : (
+                  <VideoCamera size={22} />
+                )}
+              </IconButton>
+            </Stack>
+          )}
         </Stack>
       </DialogContent>
-      <DialogActions sx={{ justifyContent: "center", pb: 2 }}>
-        <Button
-          onClick={handleDisconnect}
-          variant="contained"
-          color="error"
-          startIcon={<PhoneDisconnect size={20} />}
-        >
-          End Call
-        </Button>
-      </DialogActions>
+      {!isPipMode && (
+        <DialogActions sx={{ justifyContent: "center", pb: 2 }}>
+          <Button
+            onClick={handleDisconnect}
+            variant="contained"
+            color="error"
+            startIcon={<PhoneDisconnect size={20} />}
+          >
+            End Call
+          </Button>
+        </DialogActions>
+      )}
     </Dialog>
   );
 };

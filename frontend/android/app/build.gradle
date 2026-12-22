@@ -1,15 +1,27 @@
 apply plugin: 'com.android.application'
 
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def trackonStoreFilePath = keystoreProperties['storeFile'] ?: System.getenv('TRACKON_STORE_FILE') ?: 'release-key.jks'
+def trackonStorePassword = keystoreProperties['storePassword'] ?: System.getenv('TRACKON_STORE_PASSWORD')
+def trackonKeyAlias = keystoreProperties['keyAlias'] ?: System.getenv('TRACKON_KEY_ALIAS')
+def trackonKeyPassword = keystoreProperties['keyPassword'] ?: System.getenv('TRACKON_KEY_PASSWORD')
+def hasReleaseSigning = trackonStorePassword && trackonKeyAlias && trackonKeyPassword && file(trackonStoreFilePath).exists()
+
 android {
     namespace = "com.rudraksh.TrackChat"
-    compileSdk = 36 // <-- Updated to 36
+    compileSdk = rootProject.ext.compileSdkVersion
 
     defaultConfig {
         applicationId "com.trackon.app"
         minSdkVersion rootProject.ext.minSdkVersion
-        targetSdkVersion 36 // <-- Updated to 36
-        versionCode 23     // <-- Bumped strictly higher to fix Play Console upgrade error
-        versionName "1.0.7"
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 90 // <-- Auto-bumped for Play Console release
+        versionName "1.0.13"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -24,10 +36,12 @@ android {
             enableV3Signing = true
         }
         release {
-            storeFile file('release-key.jks')
-            storePassword 'trackon123'
-            keyAlias 'trackon'
-            keyPassword 'trackon123'
+            if (hasReleaseSigning) {
+                storeFile file(trackonStoreFilePath)
+                storePassword trackonStorePassword
+                keyAlias trackonKeyAlias
+                keyPassword trackonKeyPassword
+            }
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -38,7 +52,9 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
-            signingConfig signingConfigs.release
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -70,15 +86,12 @@ dependencies {
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
+    implementation 'me.leolin:ShortcutBadger:1.1.22@aar'
+    implementation ('io.socket:socket.io-client:2.1.1') {
+        exclude group: 'org.json', module: 'json'
+    }
 }
 
 apply from: 'capacitor.build.gradle'
 
-try {
-    def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
-        apply plugin: 'com.google.gms.google-services'
-    }
-} catch(Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
-}
+

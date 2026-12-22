@@ -22,6 +22,7 @@ import { SimpleBarStyle } from "../../components/Scrollbar";
 import StatusAvatar from "../../components/Status/StatusAvatar";
 import CreateStatusDialog from "../../sections/dashboard/status/CreateStatusDialog";
 import StatusPlayer from "../../sections/dashboard/status/StatusPlayer";
+import StatusHighlightsBar from "../../sections/dashboard/status/StatusHighlightsBar";
 import { FetchAllStatuses } from "../../redux/slices/status";
 import { fToNow } from "../../utils/formatTime";
 
@@ -40,6 +41,35 @@ const Status = () => {
 
   // Currently viewing status group: null | { isOwn: boolean, user: object, statuses: array }
   const [activeStory, setActiveStory] = useState(null);
+
+  // Handle hardware / gesture back button when viewing a story or create dialog
+  useEffect(() => {
+    if (!activeStory) return;
+    window.__backHandlers = window.__backHandlers || [];
+    const handler = () => {
+      setActiveStory(null);
+      return true;
+    };
+    window.__backHandlers.push(handler);
+    return () => {
+      const idx = window.__backHandlers.indexOf(handler);
+      if (idx !== -1) window.__backHandlers.splice(idx, 1);
+    };
+  }, [activeStory]);
+
+  useEffect(() => {
+    if (!openCreateDialog) return;
+    window.__backHandlers = window.__backHandlers || [];
+    const handler = () => {
+      setOpenCreateDialog(false);
+      return true;
+    };
+    window.__backHandlers.push(handler);
+    return () => {
+      const idx = window.__backHandlers.indexOf(handler);
+      if (idx !== -1) window.__backHandlers.splice(idx, 1);
+    };
+  }, [openCreateDialog]);
 
   // Fetch statuses on mount
   useEffect(() => {
@@ -165,6 +195,8 @@ const Status = () => {
         </Stack>
 
         <Divider />
+
+        <StatusHighlightsBar />
 
         {/* STATUS LIST SCROLLER */}
         <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
@@ -563,6 +595,7 @@ const Status = () => {
         {!isDesktop && activeStory ? (
           <Box sx={{ width: "100%", height: "100%" }}>
             <StatusPlayer
+              key={activeStory.isOwn ? "own" : activeStory.user?._id || "player"}
               user={activeStory.user}
               statuses={activeStory.statuses}
               isOwn={activeStory.isOwn}

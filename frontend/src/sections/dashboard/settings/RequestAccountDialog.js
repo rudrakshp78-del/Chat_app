@@ -30,6 +30,8 @@ import {
 } from "phosphor-react";
 import { useSelector, useDispatch } from "react-redux";
 import { showSnackbar } from "../../../redux/slices/app";
+import { LogoutUser } from "../../../redux/slices/auth";
+import { featuresApi } from "../../../utils/featuresApi";
 
 const RequestAccountDialog = ({ open, handleClose }) => {
   const theme = useTheme();
@@ -45,52 +47,51 @@ const RequestAccountDialog = ({ open, handleClose }) => {
   });
 
   const [loading, setLoading] = useState(false);
+  const [serverExportData, setServerExportData] = useState(null);
 
-  const handleRequest = () => {
+  const handleRequest = async () => {
     setLoading(true);
-    setTimeout(() => {
-      setLoading(false);
+    try {
+      const res = await featuresApi.exportAccountData();
+      setServerExportData(res.data?.data || null);
       setStatus("ready");
       localStorage.setItem("Trackon_account_report_status", "ready");
       dispatch(
         showSnackbar({
           severity: "success",
-          message: "Your account information report is ready to download!",
+          message: "Real account export ready from server!",
         })
       );
-    }, 1200);
+    } catch (err) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: err?.message || "Failed to generate server export",
+        })
+      );
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleDownload = () => {
-    const reportData = {
-      title: "Trackon Account Information Report",
-      generatedAt: new Date().toISOString(),
-      account: {
-        userId: user?._id || window.localStorage.getItem("user_id"),
-        name:
-          `${user?.firstName || ""} ${user?.lastName || ""}`.trim() || "User",
-        email: user?.email || "Not specified",
-        about:
-          user?.about &&
-          !/^hey there! i am using (whatsapp|tawk|trackon)\.?$/i.test(
-            user.about.trim()
-          )
-            ? user.about
-            : "Hello everyone! Just chill on Track-Chat",
-        status: user?.status || "Online",
-        avatar: user?.avatar ? "Custom DP Configured" : "Default Avatar",
-        links: user?.links || [],
-      },
-      security: {
-        endToEndEncryption: "Enabled (256-bit P2P)",
-        twoStepVerification: "Active",
-      },
-      device: {
-        platform: navigator.platform,
-        userAgent: navigator.userAgent,
-        language: navigator.language,
-      },
-    };
+  const handleDownload = async () => {
+    let reportData = serverExportData;
+    if (!reportData) {
+      try {
+        const res = await featuresApi.exportAccountData();
+        reportData = res.data?.data;
+      } catch {
+        reportData = {
+          title: "Track-Chat Account Export",
+          generatedAt: new Date().toISOString(),
+          account: {
+            userId: user?._id || window.localStorage.getItem("user_id"),
+            name: `${user?.firstName || ""} ${user?.lastName || ""}`.trim() || "User",
+            email: user?.email || "Not specified",
+          },
+        };
+      }
+    }
 
     const blob = new Blob([JSON.stringify(reportData, null, 2)], {
       type: "application/json",
@@ -98,7 +99,7 @@ const RequestAccountDialog = ({ open, handleClose }) => {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `Trackon_Account_Report_${Date.now()}.json`;
+    link.download = `TrackChat_Account_Export_${Date.now()}.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -107,9 +108,37 @@ const RequestAccountDialog = ({ open, handleClose }) => {
     dispatch(
       showSnackbar({
         severity: "success",
-        message: "Report downloaded successfully!",
+        message: "Account export downloaded!",
       })
     );
+  };
+
+  const handleDeleteAccount = async () => {
+    const confirm = window.prompt(
+      'This permanently deletes your account and data. Type DELETE to confirm:'
+    );
+    if (confirm !== "DELETE") return;
+    const password = window.prompt(
+      'For security, enter your account password (leave blank only if you signed up with Google):'
+    );
+    try {
+      await featuresApi.deleteAccount("DELETE", password || "");
+      dispatch(
+        showSnackbar({
+          severity: "info",
+          message: "Account permanently deleted. Redirecting...",
+        })
+      );
+      await dispatch(LogoutUser());
+      window.location.href = "/auth/login";
+    } catch (err) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: err?.message || "Could not delete account",
+        })
+      );
+    }
   };
 
   return (
@@ -173,8 +202,8 @@ const RequestAccountDialog = ({ open, handleClose }) => {
               severity="info"
               sx={{ mt: 1.5, py: 0.5, fontSize: "0.8rem" }}
             >
-              This report does <strong>not</strong> include your personal
-              messages, as chat messages are end-to-end encrypted.
+              This JSON export includes your account profile, message records,
+              groups, call logs, and status metadata stored on the server.
             </Alert>
           </Paper>
 
@@ -304,7 +333,10 @@ const RequestAccountDialog = ({ open, handleClose }) => {
         </Stack>
       </DialogContent>
 
-      <DialogActions sx={{ px: 3, py: 2 }}>
+      <DialogActions sx={{ px: 3, py: 2, justifyContent: "space-between" }}>
+        <Button color="error" size="small" onClick={handleDeleteAccount}>
+          Delete Account Permanently
+        </Button>
         <Button onClick={handleClose}>Close</Button>
       </DialogActions>
     </Dialog>

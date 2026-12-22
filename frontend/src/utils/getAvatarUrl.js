@@ -28,11 +28,13 @@ export const getAvatarUrl = (avatar) => {
     return DEFAULT_USER_AVATAR;
   }
 
-  // If pointing to cloudflare-ipfs or dead IPFS, or legacy dicebear cartoon caricatures
+  // Block dead IPFS gateways; allow curated HTTPS DiceBear avataaars presets used in Profile picker
+  if (trimmed.includes("cloudflare-ipfs.com") || trimmed.includes("ipfs/")) {
+    return DEFAULT_USER_AVATAR;
+  }
   if (
-    trimmed.includes("cloudflare-ipfs.com") ||
-    trimmed.includes("ipfs/") ||
-    trimmed.includes("dicebear.com")
+    trimmed.includes("dicebear.com") &&
+    !trimmed.startsWith("https://api.dicebear.com/7.x/avataaars/svg?seed=")
   ) {
     return DEFAULT_USER_AVATAR;
   }

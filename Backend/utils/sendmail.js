@@ -1,22 +1,14 @@
-// 
 const sgMail = require("@sendgrid/mail");
 
 const apiKey = process.env.SENDGRID_API_KEY;
-
-console.log("========== SENDGRID ==========");
-console.log("API key exists:", !!apiKey);
-console.log("API key starts SG:", apiKey?.startsWith("SG."));
-console.log("API key length:", apiKey?.length);
-console.log(
-  "API key preview:",
-  apiKey ? `${apiKey.slice(0, 5)}...${apiKey.slice(-4)}` : "MISSING"
-);
-console.log("FROM:", process.env.SENDGRID_FROM_EMAIL);
-console.log("==============================");
-
-sgMail.setApiKey(apiKey);
+if (apiKey) {
+  sgMail.setApiKey(apiKey);
+}
 
 const sendSGMail = async ({ to, subject, html, text }) => {
+  if (!apiKey) {
+    throw new Error("SENDGRID_API_KEY is not configured.");
+  }
   const msg = {
     to,
     from: process.env.SENDGRID_FROM_EMAIL,
@@ -24,21 +16,7 @@ const sendSGMail = async ({ to, subject, html, text }) => {
     text,
     html,
   };
-
-  try {
-    const response = await sgMail.send(msg);
-
-    console.log("✅ SendGrid:", response[0].statusCode);
-
-    return response;
-  } catch (error) {
-    console.error(
-      "❌ SendGrid error:",
-      error.response?.body || error.message
-    );
-
-    throw error;
-  }
+  return sgMail.send(msg);
 };
 
 module.exports = sendSGMail;

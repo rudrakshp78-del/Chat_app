@@ -1,8 +1,8 @@
 // Helpers for Chat Retention (After Viewing, 24 Hours, Permanently), Privacy & Manage Friendship
+import { isChatPinned, toggleChatPinned } from "./chatStatesStore";
 
 const RETENTION_STORAGE_KEY = "trackon_chat_retention";
 const NICKNAME_STORAGE_KEY = "trackon_friend_nicknames";
-const PINNED_FRIENDS_KEY = "trackon_pinned_friends";
 const BLOCKED_CONTACTS_KEY = "trackon_blocked_contacts";
 const PRIVACY_STORAGE_KEY = "Trackon_privacy_settings";
 
@@ -21,6 +21,7 @@ export const DEFAULT_PRIVACY_SETTINGS = {
 export const RETENTION_MODES = [
   {
     id: "after_viewing",
+    icon: "👁️",
     title: "After Viewing",
     label: "After Viewing",
     subtitle: "Messages disappear automatically once you view and leave the chat",
@@ -29,6 +30,7 @@ export const RETENTION_MODES = [
   },
   {
     id: "24_hours",
+    icon: "🕒",
     title: "24 Hours after Viewing",
     label: "24 Hours after Viewing",
     subtitle: "Messages are kept for 24 hours and then automatically cleared",
@@ -37,9 +39,10 @@ export const RETENTION_MODES = [
   },
   {
     id: "permanent",
-    title: "Permanently (Keep Chats)",
-    label: "Permanently (Keep Chats)",
-    subtitle: "Messages are saved permanently in this chat unless deleted",
+    icon: "♾️",
+    title: "Permanently",
+    label: "Permanently",
+    subtitle: "Messages are saved in this chat unless deleted",
     shortLabel: "Permanently",
     badge: "♾️ Permanently",
   },
@@ -148,41 +151,13 @@ export function setFriendNickname(conversationId, nickname) {
   }
 }
 
-// Best Friend / Pinned Chat
+// Best Friend / Pinned Chat (MongoDB-backed via chatStatesStore)
 export function isFriendPinned(conversationId) {
-  if (!conversationId) return false;
-  try {
-    const list = JSON.parse(localStorage.getItem(PINNED_FRIENDS_KEY) || "[]");
-    return list.includes(String(conversationId));
-  } catch {
-    return false;
-  }
+  return isChatPinned(conversationId);
 }
 
 export function toggleFriendPinned(conversationId) {
-  if (!conversationId) return false;
-  try {
-    const list = JSON.parse(localStorage.getItem(PINNED_FRIENDS_KEY) || "[]");
-    const key = String(conversationId);
-    let next;
-    let isNowPinned;
-    if (list.includes(key)) {
-      next = list.filter((item) => item !== key);
-      isNowPinned = false;
-    } else {
-      next = Array.from(new Set([...list, key]));
-      isNowPinned = true;
-    }
-    localStorage.setItem(PINNED_FRIENDS_KEY, JSON.stringify(next));
-    window.dispatchEvent(
-      new CustomEvent("friendship_updated", {
-        detail: { conversation_id: key, pinned: isNowPinned },
-      })
-    );
-    return isNowPinned;
-  } catch {
-    return false;
-  }
+  return toggleChatPinned(conversationId);
 }
 
 // Block / Unblock Contact (synced across Contact.js, ManageFriendshipDialog, and PrivacyDialog)
@@ -342,5 +317,35 @@ export function setFriendRequestAccepted(requestId, isAccepted, userId) {
   } catch (err) {
     console.error("Failed to update accepted friend requests:", err);
     return false;
+  }
+}
+
+// ----------------------------------------------------------------------
+// Per-Chat Cleared/Deleted Timestamp Helpers (for safe call history sync)
+// ----------------------------------------------------------------------
+const CHAT_CLEARED_AT_KEY_PREFIX = "trackon_chat_cleared_at_";
+
+export function getChatClearedTimestamp(conversationId, userId) {
+  if (!conversationId) return 0;
+  try {
+    const uid = userId || localStorage.getItem("user_id") || "default";
+    const raw = localStorage.getItem(`${CHAT_CLEARED_AT_KEY_PREFIX}${uid}`);
+    const map = raw ? JSON.parse(raw) : {};
+    return Number(map[String(conversationId)]) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setChatClearedTimestamp(conversationId, userId, timestampMs = Date.now()) {
+  if (!conversationId) return;
+  try {
+    const uid = userId || localStorage.getItem("user_id") || "default";
+    const raw = localStorage.getItem(`${CHAT_CLEARED_AT_KEY_PREFIX}${uid}`);
+    const map = raw ? JSON.parse(raw) : {};
+    map[String(conversationId)] = Number(timestampMs) || Date.now();
+    localStorage.setItem(`${CHAT_CLEARED_AT_KEY_PREFIX}${uid}`, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
   }
 }

@@ -16,7 +16,6 @@
 -keep public class * extends com.getcapacitor.Plugin { *; }
 
 # Prevent R8 full mode from optimizing interface/annotations into null via reflection checks
--keep @interface com.getcapacitor.annotation.** { *; }
 -keep @interface com.getcapacitor.PluginMethod { *; }
 
 # Ensure reflection-based lookup on non-public base classes doesn't fail
@@ -30,12 +29,26 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# Keep our MainActivity
--keep class com.rudraksh.TrackChat.MainActivity { *; }
+# Keep all app classes and helpers safe from obfuscation
+-keep class com.rudraksh.TrackChat.** { *; }
+-dontwarn com.rudraksh.TrackChat.**
+
+# ShortcutBadger - Keep all badgers and reflection interfaces
+-keep class me.leolin.shortcutbadger.** { *; }
+-keep interface me.leolin.shortcutbadger.** { *; }
+-keep class me.leolin.shortcutbadger.impl.** { *; }
+-dontwarn me.leolin.shortcutbadger.**
 
 # Preserve line numbers and source file for Play Console de-obfuscation & crash stack traces
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
+
+# Keep Socket.IO / Engine.IO / OkHttp / JSON classes used by TrackonBackgroundService
+-keep class io.socket.** { *; }
+-keep class okhttp3.** { *; }
+-keep class okio.** { *; }
+-keep class org.json.** { *; }
+-dontwarn okhttp3.**
 
 # Suppress common non-fatal warnings
 -dontwarn com.google.android.gms.**

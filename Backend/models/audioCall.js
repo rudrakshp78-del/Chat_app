@@ -25,12 +25,24 @@ const audioCallSchema = new mongoose.Schema({
   },
   startedAt: {
     type: Date,
-    default: Date.now(),
+    default: Date.now,
+  },
+  acceptedAt: {
+    type: Date,
   },
   endedAt: {
     type: Date,
   },
+  chatLogged: {
+    type: Boolean,
+    default: false,
+  },
 });
+
+audioCallSchema.index({ participants: 1, startedAt: -1 });
+audioCallSchema.index({ chatLogged: 1, status: 1, startedAt: -1 });
+audioCallSchema.index({ to: 1, status: 1, startedAt: -1 });
+audioCallSchema.index({ from: 1, startedAt: -1 });
 
 const AudioCall = new mongoose.model("AudioCall", audioCallSchema);
 module.exports = AudioCall;

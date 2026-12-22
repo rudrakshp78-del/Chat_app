@@ -66,11 +66,29 @@ const StarredMessages = () => {
             flexGrow: 1,
             minHeight: 0,
             overflowY: "auto",
+            px: { xs: 2, sm: 3 },
+            pt: 3,
+            pb: 1,
           }}
-          p={3}
           spacing={3}
         >
-            <Message starredOnly={true} />
+          <Message starredOnly={true} />
+
+          {/* Bottom Safe Area Spacer */}
+          <Box
+            sx={{
+              width: "100%",
+              height: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 28px)",
+                md: "16px",
+              },
+              minHeight: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 28px)",
+                md: "16px",
+              },
+              flexShrink: 0,
+            }}
+          />
         </Stack>
       </Stack>
     </Box>

@@ -1,7 +1,10 @@
 import { createSlice } from "@reduxjs/toolkit";
 import axios from "../../utils/axios";
+import { hydrateChatStates } from "../../utils/chatStatesStore";
 // import S3 from "../../utils/s3";
+// eslint-disable-next-line no-unused-vars
 import { v4 } from "uuid";
+// eslint-disable-next-line no-unused-vars
 import { S3_BUCKET_NAME } from "../../config";
 // ----------------------------------------------------------------------
 
@@ -43,6 +46,9 @@ const slice = createSlice({
     // Toggle Sidebar
     toggleSideBar(state) {
       state.sideBar.open = !state.sideBar.open;
+    },
+    closeSideBar(state) {
+      state.sideBar.open = false;
     },
     updateSideBarType(state, action) {
       state.sideBar.type = action.payload.type;
@@ -87,11 +93,10 @@ const slice = createSlice({
       if (action.payload?.app) {
         state.user = action.payload.app.user || state.user;
       }
-      // Always open the app on the main dashboard rather than a previously open chat
-      state.room_id = null;
-      state.chat_type = null;
-      if (state.sideBar) {
-        state.sideBar.open = false;
+      state.room_id = action.payload?.app?.room_id ?? null;
+      state.chat_type = action.payload?.app?.chat_type ?? null;
+      if (action.payload?.app?.sideBar) {
+        state.sideBar = action.payload.app.sideBar;
       }
     });
   },
@@ -128,7 +133,7 @@ export function ToggleSidebar() {
 }
 export function CloseSidebar() {
   return async (dispatch, getState) => {
-    dispatch(slice.actions.toggleSideBar());
+    dispatch(slice.actions.closeSideBar());
   };
 }
 export function UpdateSidebarType(type) {
@@ -310,7 +315,9 @@ export const FetchUserProfile = () => {
       })
       .then((response) => {
         console.log(response);
-        dispatch(slice.actions.fetchUser({ user: response.data.data }));
+        const userDoc = response.data.data;
+        hydrateChatStates(userDoc);
+        dispatch(slice.actions.fetchUser({ user: userDoc }));
       })
       .catch((err) => {
         console.log(err);

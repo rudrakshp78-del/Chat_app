@@ -7,10 +7,10 @@ const statusSchema = new mongoose.Schema(
       ref: "User",
       required: [true, "Status must have an author"],
     },
-    // Type of status: "text" or "image"
+    // Type of status: "text", "image", "video", or "voice"
     type: {
       type: String,
-      enum: ["text", "image"],
+      enum: ["text", "image", "video", "voice"],
       default: "text",
     },
     // Text message or caption for media
@@ -34,6 +34,56 @@ const statusSchema = new mongoose.Schema(
       type: String,
       default: "sans-serif",
     },
+    duration: {
+      type: Number,
+      default: 0,
+    },
+    filter: {
+      type: String,
+      default: "none",
+    },
+    music: {
+      title: { type: String, default: "" },
+      artist: { type: String, default: "" },
+      previewUrl: { type: String, default: "" },
+      coverUrl: { type: String, default: "" },
+      synthId: { type: String, default: "" },
+    },
+    reactions: [
+      {
+        user: {
+          type: mongoose.Schema.ObjectId,
+          ref: "User",
+        },
+        emoji: {
+          type: String,
+          default: "",
+        },
+        createdAt: {
+          type: Date,
+          default: Date.now,
+        },
+      },
+    ],
+    privacy: {
+      mode: {
+        type: String,
+        enum: ["contacts", "except", "only"],
+        default: "contacts",
+      },
+      excludedIds: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
+      includedIds: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
+    },
+    isHighlight: {
+      type: Boolean,
+      default: false,
+    },
+    highlightTitle: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 40,
+    },
     // List of users who have viewed this status
     viewers: [
       {
@@ -47,11 +97,11 @@ const statusSchema = new mongoose.Schema(
         },
       },
     ],
-    // Status expiration: exactly 24 hours from creation (WhatsApp standard)
+    // Status expiration: 24 hours from creation; null for saved Highlights so TTL does not delete them
     expiresAt: {
       type: Date,
       default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
-      index: { expires: "1s" }, // MongoDB TTL index to auto-delete expired documents
+      index: { expires: "1s" }, // MongoDB TTL index skips null/missing values
     },
     createdAt: {
       type: Date,
@@ -63,8 +113,9 @@ const statusSchema = new mongoose.Schema(
   }
 );
 
-// Index to quickly fetch active unexpired statuses
-statusSchema.index({ expiresAt: 1, createdAt: -1 });
+// Compound indexes for fast friend feed & highlights queries
+statusSchema.index({ author: 1, expiresAt: 1, createdAt: -1 });
+statusSchema.index({ author: 1, isHighlight: 1, createdAt: -1 });
 
 const Status = mongoose.model("Status", statusSchema);
 

@@ -25,6 +25,8 @@ import {
 import { Lock, X, Prohibit, Clock, ShieldCheck } from "phosphor-react";
 import { useDispatch, useSelector } from "react-redux";
 import { showSnackbar } from "../../../redux/slices/app";
+import axios from "../../../utils/axios";
+import { featuresApi } from "../../../utils/featuresApi";
 import {
   getPrivacySettings,
   savePrivacySettings,
@@ -43,10 +45,28 @@ const PrivacyDialog = ({ open, handleClose }) => {
   const [blockedIds, setBlockedIds] = useState(() => getBlockedContactsList());
 
   useEffect(() => {
-    if (open) {
-      setPrivacy(getPrivacySettings());
-      setBlockedIds(getBlockedContactsList());
-    }
+    if (!open) return;
+    setPrivacy(getPrivacySettings());
+    setBlockedIds(getBlockedContactsList());
+    // Sync authoritative privacy settings from server
+    featuresApi
+      .getPrivacy()
+      .then((res) => {
+        const srv = res?.data?.data;
+        if (srv && typeof srv === "object") {
+          const synced = savePrivacySettings({
+            ...(srv.lastSeen ? { lastSeen: srv.lastSeen } : {}),
+            ...(srv.profilePhoto ? { profilePhoto: srv.profilePhoto } : {}),
+            ...(srv.about ? { about: srv.about } : {}),
+            ...(typeof srv.readReceipts === "boolean" ? { readReceipts: srv.readReceipts } : {}),
+            ...(srv.groups ? { groups: srv.groups } : {}),
+            ...(srv.disappearingTimer ? { disappearingTimer: srv.disappearingTimer } : {}),
+            ...(typeof srv.screenSecurity === "boolean" ? { screenSecurity: srv.screenSecurity } : {}),
+          });
+          setPrivacy(synced);
+        }
+      })
+      .catch(() => {});
   }, [open]);
 
   const handleChange = (field, value) => {
@@ -85,7 +105,24 @@ const PrivacyDialog = ({ open, handleClose }) => {
     return items;
   }, [blockedIds, privacy.blockedContacts, conversations]);
 
-  const handleUnblock = (item) => {
+  const handleUnblock = async (item) => {
+    const conv = conversations.find((c) => String(c.id) === String(item.id));
+    const targetUserId = conv?.user_id || (/^[0-9a-fA-F]{24}$/.test(String(item.id)) ? String(item.id) : null);
+
+    if (targetUserId) {
+      try {
+        await axios.post("/user/unblock-user", { userId: targetUserId });
+      } catch (err) {
+        dispatch(
+          showSnackbar({
+            severity: "error",
+            message: err?.message || `Could not unblock ${item.name} on server.`,
+          })
+        );
+        return;
+      }
+    }
+
     if (blockedIds.includes(String(item.id))) {
       togglePersonBlocked(item.id, item.name);
     }
@@ -98,20 +135,41 @@ const PrivacyDialog = ({ open, handleClose }) => {
 
     dispatch(
       showSnackbar({
-        severity: "info",
+        severity: "success",
         message: `Unblocked ${item.name}`,
       })
     );
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     savePrivacySettings(privacy);
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: "Privacy settings updated successfully!",
-      })
-    );
+    try {
+      await featuresApi.updatePrivacy({
+        lastSeen: privacy.lastSeen,
+        profilePhoto: privacy.profilePhoto,
+        about: privacy.about,
+        readReceipts: privacy.readReceipts,
+        groups: privacy.groups,
+        disappearingTimer: privacy.disappearingTimer || "Off",
+        screenSecurity: privacy.screenSecurity !== false,
+      });
+      if (typeof window !== "undefined" && window.AndroidSecurityBridge?.setScreenSecurity) {
+        window.AndroidSecurityBridge.setScreenSecurity(privacy.screenSecurity !== false);
+      }
+      dispatch(
+        showSnackbar({
+          severity: "success",
+          message: "Privacy settings saved & enforced on server!",
+        })
+      );
+    } catch {
+      dispatch(
+        showSnackbar({
+          severity: "info",
+          message: "Saved locally (will sync when online).",
+        })
+      );
+    }
     handleClose();
   };
 
@@ -311,7 +369,7 @@ const PrivacyDialog = ({ open, handleClose }) => {
                       handleChange("disappearingTimer", e.target.value)
                     }
                   >
-                    <MenuItem value="Off">Permanently (Keep)</MenuItem>
+                    <MenuItem value="Off">Permanently</MenuItem>
                     <MenuItem value="After Viewing">👁️ After Viewing</MenuItem>
                     <MenuItem value="24 Hours">🕒 24 Hours</MenuItem>
                     <MenuItem value="7 Days">7 Days</MenuItem>

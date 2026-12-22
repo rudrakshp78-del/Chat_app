@@ -9,19 +9,27 @@ import SideBar from "./sidebar";
 import BottomNav from "./BottomNav";
 import InAppNotification from "../../components/InAppNotification";
 import FirstTimeNotificationDialog from "../../components/FirstTimeNotificationDialog";
+import CallMiniOverlay from "../../components/CallMiniOverlay";
+import { flushOutbox } from "../../utils/offlineOutbox";
 import PullToRefresh from "../../components/PullToRefresh";
+import SwipeableTabs from "../../components/SwipeableTabs";
+import { SwipeTabsProvider } from "../../contexts/SwipeTabsContext";
+import {
+  isChatsTabPathname,
+  isMainTabPathname,
+} from "../../utils/swipeTabsHelpers";
 import {
   playNotificationChime,
   showOutsideNotification,
   updateAppBadge,
   clearConversationNotification,
-  requestNotificationPermission,
   unlockAudio,
+  stopIncomingCallRingtone,
 } from "../../utils/notification";
-import { initPushNotifications } from "../../utils/pushNotification";
 
 import {
   CloseSidebar,
+  FetchCallLogs,
   FetchFriendRequests,
   FetchFriends,
   FetchUserProfile,
@@ -32,9 +40,11 @@ import {
 } from "../../redux/slices/app";
 
 import { socket, connectSocket } from "../../socket";
-import axios from "../../utils/axios";
+import axios, { refreshTokenNow } from "../../utils/axios";
 import { BASE_URL } from "../../config";
-import { updateToken } from "../../redux/slices/auth";
+import { LogoutUser, updateToken } from "../../redux/slices/auth";
+import { decodeJwt, getSavedToken } from "../../utils/jwt";
+import { enqueueOutboxEvent } from "../../utils/offlineOutbox";
 
 import {
   FetchDirectConversations,
@@ -50,6 +60,7 @@ import {
   ClearDirectMessages,
   MarkMessagesSeen,
   MarkMessagesDelivered,
+  UpdateUserOnlineStatus,
 } from "../../redux/slices/Conversation";
 
 import {
@@ -74,6 +85,11 @@ import VideoCallDialog from "../../sections/dashboard/video/CallDialog";
 import { FetchAllStatuses } from "../../redux/slices/status";
 
 import { isConversationMuted } from "../../utils/muteHelpers";
+import {
+  fetchChatStatesFromServer,
+  fetchGroupsFromServer,
+  hydrateChatStates,
+} from "../../utils/chatStatesStore";
 
 const DashboardLayout = () => {
   const theme = useTheme();
@@ -90,19 +106,25 @@ const DashboardLayout = () => {
     (state) => state.conversation.direct_chat,
   );
 
-  const { open_audio_notification_dialog, open_audio_dialog } = useSelector(
+  const { open_audio_notification_dialog, open_audio_dialog, call_queue: audio_queue = [] } = useSelector(
     (state) => state.audioCall,
   );
 
-  const { open_video_notification_dialog, open_video_dialog } = useSelector(
+  const { open_video_notification_dialog, open_video_dialog, call_queue: video_queue = [] } = useSelector(
     (state) => state.videoCall,
   );
+
+  const activeCallEntry = open_video_dialog ? video_queue[0] : audio_queue[0];
+  const activeCallPartnerName = activeCallEntry
+    ? `${activeCallEntry?.from_user?.firstName || activeCallEntry?.to_user?.firstName || activeCallEntry?.caller_name || "Call"}`.trim()
+    : "Call";
 
   const { current_conversation } = useSelector(
     (state) => state.conversation.direct_chat,
   );
 
-  const { room_id, sideBar } = useSelector((state) => state.app);
+  const room_id = useSelector((state) => state.app.room_id);
+  const sideBar = useSelector((state) => state.app.sideBar);
 
   const room_id_ref = useRef(room_id);
   useEffect(() => {
@@ -121,6 +143,18 @@ const DashboardLayout = () => {
   useEffect(() => {
     pathname_ref.current = location.pathname;
   }, [location.pathname]);
+
+  const isDesktop_ref = useRef(isDesktop);
+  useEffect(() => {
+    isDesktop_ref.current = isDesktop;
+  }, [isDesktop]);
+
+  const isCallActiveRef = useRef(false);
+  useEffect(() => {
+    isCallActiveRef.current = Boolean(
+      open_audio_dialog || open_video_dialog || open_audio_notification_dialog || open_video_notification_dialog
+    );
+  }, [open_audio_dialog, open_video_dialog, open_audio_notification_dialog, open_video_notification_dialog]);
 
   // Handle Android hardware / gesture back button inside mobile chat, contact sidebar, modal dialogs, or sub-pages
   useEffect(() => {
@@ -159,9 +193,13 @@ const DashboardLayout = () => {
         return "HANDLED";
       }
 
-      // 3. Contact Sidebar: if in Shared/Starred, step back to Contact; else close sidebar
+      // 3. Contact Sidebar: if in Shared/Starred/CallHistory, step back to Contact; else close sidebar
       if (sideBar_ref.current?.open) {
-        if (sideBar_ref.current?.type === "SHARED" || sideBar_ref.current?.type === "STARRED") {
+        if (
+          sideBar_ref.current?.type === "SHARED" ||
+          sideBar_ref.current?.type === "STARRED" ||
+          sideBar_ref.current?.type === "CALL_HISTORY"
+        ) {
           dispatch(UpdateSidebarType("CONTACT"));
         } else {
           dispatch(CloseSidebar());
@@ -195,6 +233,67 @@ const DashboardLayout = () => {
       delete window.__handleAndroidBack;
     };
   }, [dispatch, navigate]);
+
+  // Handle reconnect outbox flush, session revocation, auth expiry & token sync
+  useEffect(() => {
+    const onReconnectFlush = () => flushOutbox(socket);
+    const onSessionRevoked = (payload) => {
+      const uid = String(user_id || window.localStorage.getItem("user_id") || "");
+      if (payload?.user_id && String(payload.user_id) === uid) {
+        const currentTok = getSavedToken();
+        const decoded = currentTok ? decodeJwt(currentTok) : null;
+        if (payload.keepSessionId && decoded?.sid && decoded.sid === payload.keepSessionId) {
+          return;
+        }
+        dispatch(showSnackbar({ severity: "warning", message: "Session signed out from another device." }));
+        dispatch(LogoutUser());
+      }
+    };
+    const onAuthExpired = () => {
+      dispatch(showSnackbar({ severity: "warning", message: "Your session expired. Please sign in again." }));
+      dispatch(LogoutUser());
+    };
+    const onTokenUpdated = (e) => {
+      if (e?.detail?.token) {
+        dispatch(updateToken({ token: e.detail.token }));
+      }
+    };
+    const onGroupCall = (payload) => {
+      if (payload?.groupName) {
+        dispatch(
+          showSnackbar({
+            severity: "info",
+            message: `${payload.callType === "video" ? "Video" : "Audio"} call started in ${payload.groupName}`,
+          })
+        );
+      }
+    };
+    const onTimeChatSent = (payload) => {
+      dispatch(
+        showSnackbar({
+          severity: "success",
+          message: `⏰ Time Chat sent: "${String(payload?.text || "").slice(0, 40)}"`,
+        })
+      );
+    };
+    socket.on("connect", onReconnectFlush);
+    socket.on("session_revoked", onSessionRevoked);
+    socket.on("group_call_incoming", onGroupCall);
+    socket.on("time_chat_sent", onTimeChatSent);
+    window.addEventListener("online", onReconnectFlush);
+    window.addEventListener("trackon_auth_expired", onAuthExpired);
+    window.addEventListener("trackon_token_updated", onTokenUpdated);
+
+    return () => {
+      socket.off("connect", onReconnectFlush);
+      socket.off("session_revoked", onSessionRevoked);
+      socket.off("group_call_incoming", onGroupCall);
+      socket.off("time_chat_sent", onTimeChatSent);
+      window.removeEventListener("online", onReconnectFlush);
+      window.removeEventListener("trackon_auth_expired", onAuthExpired);
+      window.removeEventListener("trackon_token_updated", onTokenUpdated);
+    };
+  }, [dispatch, user_id]);
 
   // Handle tapping a native notification from the Android notification bar
   useEffect(() => {
@@ -230,7 +329,11 @@ const DashboardLayout = () => {
 
     const handlePopState = () => {
       if (sideBar_ref.current?.open) {
-        if (sideBar_ref.current?.type === "SHARED" || sideBar_ref.current?.type === "STARRED") {
+        if (
+          sideBar_ref.current?.type === "SHARED" ||
+          sideBar_ref.current?.type === "STARRED" ||
+          sideBar_ref.current?.type === "CALL_HISTORY"
+        ) {
           dispatch(UpdateSidebarType("CONTACT"));
         } else {
           dispatch(CloseSidebar());
@@ -247,12 +350,22 @@ const DashboardLayout = () => {
   const current_conversation_ref = useRef(current_conversation);
   useEffect(() => {
     current_conversation_ref.current = current_conversation;
+    const normalizedPath = (location.pathname || "").toLowerCase();
+    const isChatsScreen =
+      normalizedPath === "/app" ||
+      normalizedPath === "/" ||
+      normalizedPath === "/index.html";
+    const isSidebarBlocking = !isDesktop && Boolean(sideBar?.open);
+    const isChatActivelyOpen =
+      isChatsScreen && !isSidebarBlocking && Boolean(room_id);
+    const activeConvId = isChatActivelyOpen
+      ? (current_conversation?.id || room_id || "").toString()
+      : "";
+
     if (typeof window !== "undefined" && window.AndroidNotificationBridge?.setActiveConversation) {
-      window.AndroidNotificationBridge.setActiveConversation(
-        current_conversation?.id?.toString() || ""
-      );
+      window.AndroidNotificationBridge.setActiveConversation(activeConvId);
     }
-  }, [current_conversation]);
+  }, [current_conversation, room_id, location.pathname, sideBar?.open, isDesktop]);
 
   useEffect(() => {
     if (user_id && typeof window !== "undefined" && window.AndroidNotificationBridge?.setLoggedInUser) {
@@ -260,31 +373,18 @@ const DashboardLayout = () => {
         window.localStorage.getItem("token") ||
         window.localStorage.getItem("accessToken") ||
         "";
-      window.AndroidNotificationBridge.setLoggedInUser(user_id, authToken);
+      window.AndroidNotificationBridge.setLoggedInUser(user_id, authToken, BASE_URL);
     }
   }, [user_id]);
 
-  // Proactively validate and refresh token on app mount / dashboard view
+  // Proactively validate and refresh token on app mount / dashboard view (single-flight mutex)
   useEffect(() => {
-    const currentToken =
-      typeof window !== "undefined"
-        ? window.localStorage.getItem("token") || window.localStorage.getItem("accessToken")
-        : null;
-
+    const currentToken = getSavedToken();
     if (currentToken) {
-      axios
-        .post("/auth/refresh-token", { token: currentToken })
-        .then((res) => {
-          if (res.data?.token) {
-            const freshToken = res.data.token;
+      refreshTokenNow()
+        .then((freshToken) => {
+          if (freshToken) {
             dispatch(updateToken({ token: freshToken }));
-            if (typeof window !== "undefined") {
-              window.localStorage.setItem("token", freshToken);
-              window.localStorage.setItem("accessToken", freshToken);
-              if (user_id && window.AndroidNotificationBridge?.setLoggedInUser) {
-                window.AndroidNotificationBridge.setLoggedInUser(user_id, freshToken);
-              }
-            }
           }
         })
         .catch((err) => {
@@ -295,6 +395,9 @@ const DashboardLayout = () => {
 
   const conversations_ref = useRef(conversations);
   const notifiedMessageIdsRef = useRef(new Set());
+  const handledCallRoomsRef = useRef(new Map());
+  const alertedCallRoomsRef = useRef(new Map());
+  const currentIncomingRoomRef = useRef("");
   useEffect(() => {
     conversations_ref.current = conversations;
     const totalUnread = (conversations || []).reduce(
@@ -304,9 +407,8 @@ const DashboardLayout = () => {
     updateAppBadge(totalUnread);
   }, [conversations]);
 
-  // Request notification permissions (Native Android 13+ and Web) and unlock audio pipeline
+  // Unlock audio pipeline on mount (permissions dialog handles requesting all permissions cleanly)
   useEffect(() => {
-    requestNotificationPermission();
     unlockAudio();
   }, []);
 
@@ -350,6 +452,40 @@ const DashboardLayout = () => {
       return;
     }
 
+    const formatIncomingPreview = (msg) => {
+      if (!msg) return "New message";
+      const rawType = msg.type || msg.subtype || "Text";
+      const isCallMsg = String(rawType).toLowerCase() === "call";
+      const callType =
+        msg.callType ||
+        (String(msg.text || msg.message || "").toLowerCase().includes("video")
+          ? "video"
+          : "audio");
+      const isMissed =
+        isCallMsg &&
+        (msg.callVerdict === "Missed" ||
+          String(msg.text || "").toLowerCase().includes("missed"));
+
+      if (isMissed) {
+        return callType === "video" ? "📹 Missed video call" : "📞 Missed voice call";
+      }
+      if (rawType === "Voice" || rawType === "Audio" || msg.subtype === "voice") {
+        return "🎤 Voice message";
+      }
+      const txt = msg.text !== undefined ? msg.text : msg.message;
+      if (txt) return txt;
+      if (rawType === "Media" || msg.subtype === "img") {
+        return "📷 Photo";
+      }
+      if (rawType === "Document" || msg.subtype === "doc") {
+        return `📁 Document: ${msg.fileName || "File"}`;
+      }
+      if (rawType === "Sticker") {
+        return "🌟 Sticker";
+      }
+      return "New message";
+    };
+
     const handleDirectConversations = (data) => {
       if (Array.isArray(data)) {
         dispatch(FetchDirectConversations({ conversations: data }));
@@ -357,19 +493,43 @@ const DashboardLayout = () => {
         // Check if any conversation in MongoDB has an unread message that was not notified yet (Home screen & Lock screen backup)
         if (typeof document !== "undefined" && document.hidden) {
           data.forEach((conv) => {
+            const convId = (conv._id || conv.id || "").toString();
+            if (!convId || isConversationMuted(convId)) return;
+
             const unreadCount = Number(conv.unread_count) || Number(conv.unread) || 0;
             if (unreadCount > 0 && conv.last_message) {
-              const msgId = (conv.last_message._id || conv.last_message.id || "").toString();
-              const isOutgoing = (conv.last_message.from?._id || conv.last_message.from)?.toString() === user_id?.toString();
+              const lastMsg = conv.last_message;
+              const rawType = (lastMsg.type || lastMsg.subtype || "").toString().toLowerCase();
+              const isCallMsg = rawType === "call";
+              const isMissedCall =
+                isCallMsg &&
+                (lastMsg.callVerdict === "Missed" ||
+                  String(lastMsg.text || "").toLowerCase().includes("missed"));
+              if (isCallMsg && !isMissedCall) return;
+
+              const msgId = (lastMsg._id || lastMsg.id || "").toString();
+              const isOutgoing = (lastMsg.from?._id || lastMsg.from)?.toString() === user_id?.toString();
               if (msgId && !isOutgoing && !notifiedMessageIdsRef.current.has(msgId)) {
                 notifiedMessageIdsRef.current.add(msgId);
-                const senderName = conv.name || "Trackon";
-                const contentPreview = conv.last_message.text || "New message received";
+                const otherUser = Array.isArray(conv.participants)
+                  ? conv.participants.find(
+                      (p) => (p?._id || p?.id || p)?.toString() !== user_id?.toString()
+                    )
+                  : null;
+                const senderName =
+                  conv.name ||
+                  (otherUser
+                    ? `${otherUser.firstName || ""} ${otherUser.lastName || ""}`.trim()
+                    : "") ||
+                  "Trackon";
+                const senderAvatar = conv.img || otherUser?.avatar || "";
+                const contentPreview = formatIncomingPreview(lastMsg);
                 showOutsideNotification({
                   title: senderName,
                   body: contentPreview,
-                  icon: conv.img || "",
-                  conversation_id: conv._id || conv.id,
+                  icon: senderAvatar,
+                  conversation_id: convId,
+                  messageId: msgId,
                   unreadCount: Math.max(1, unreadCount),
                   totalBadgeCount: Math.max(1, unreadCount),
                   playSound: true,
@@ -388,9 +548,6 @@ const DashboardLayout = () => {
       }
     }, 12000);
 
-    // Initialize push notifications on native mobile devices
-    initPushNotifications(user_id);
-
     window.__openConversation = (convId) => {
       if (convId) {
         dispatch(SelectConversation({ room_id: convId }));
@@ -400,10 +557,13 @@ const DashboardLayout = () => {
 
     const handleSocketConnect = () => {
       socket.emit("user_connected", { user_id });
-      const savedToken = window.localStorage.getItem("fcm_token");
-      if (savedToken) {
-        socket.emit("save_fcm_token", { user_id, fcm_token: savedToken });
-      }
+      fetchChatStatesFromServer();
+      fetchGroupsFromServer();
+      import("../../utils/webrtcConfig").then(({ fetchTurnCredentials }) => {
+        import("../../utils/axios").then((module) => {
+          fetchTurnCredentials(module.default);
+        });
+      });
     };
 
     if (!socket.connected) {
@@ -432,31 +592,74 @@ const DashboardLayout = () => {
         notifiedMessageIdsRef.current.add(msgUniqueId);
       }
 
-      const isCurrentChat =
-        current_conversation_ref.current?.id?.toString() === data.conversation_id?.toString() ||
-        room_id_ref.current?.toString() === data.conversation_id?.toString();
+      const targetConvId = data.conversation_id?.toString();
+      const isCurrentChat = Boolean(
+        targetConvId &&
+          (current_conversation_ref.current?.id?.toString() === targetConvId ||
+            room_id_ref.current?.toString() === targetConvId)
+      );
 
-      // Only treat chat as actively viewed if the window is currently visible (not minimized/on home screen)
+      const activePath = (pathname_ref.current || "").toLowerCase();
+      const isChatsRoute =
+        activePath === "/app" ||
+        activePath === "/" ||
+        activePath === "/index.html";
+      const isSidebarCovering =
+        !isDesktop_ref.current && Boolean(sideBar_ref.current?.open);
+
+      // Only treat chat as actively viewed if window is visible, on the Chats route with a room open, and not covered by sidebar
       const isChatVisibleToUser =
         typeof document !== "undefined" &&
         !document.hidden &&
+        isChatsRoute &&
+        Boolean(room_id_ref.current) &&
+        !isSidebarCovering &&
         isCurrentChat;
 
-      if (isCurrentChat) {
+      const rawMsgType = message.type || message.subtype || "Text";
+      const isCallMessage =
+        String(rawMsgType).toLowerCase() === "call";
+      const resolvedCallType =
+        message.callType ||
+        (String(message.text || message.message || "")
+          .toLowerCase()
+          .includes("video")
+          ? "video"
+          : "audio");
+
+      if (targetConvId) {
         dispatch(
           AddDirectMessage({
             id: message._id || message.id,
             temp_id: message.temp_id,
-            type: "msg",
-            subtype: message.type || message.subtype || "Text",
+            conversation_id: targetConvId,
+            is_current_chat: isCurrentChat,
+            type: isCallMessage ? "Call" : "msg",
+            subtype: isCallMessage ? "Call" : rawMsgType,
             message: message.text !== undefined ? message.text : message.message,
             file: message.file,
             fileName: message.fileName || "",
+            duration: message.duration || 0,
+            callType: isCallMessage ? resolvedCallType : message.callType,
+            callVerdict: message.callVerdict || "",
+            callId: message.callId || "",
             song: message.song || null,
             reply: message.reply || "",
             starred: !!message.starred,
             reaction: message.reaction || "",
+            reactions: message.reactions || [],
             deleted: !!message.deleted,
+            edited: !!message.edited,
+            editedAt: message.editedAt || null,
+            pinned: !!message.pinned,
+            viewOnce: !!message.viewOnce,
+            viewedBy: message.viewedBy || [],
+            expiresAt: message.expiresAt || null,
+            encrypted: !!message.encrypted,
+            encryptionMeta: message.encryptionMeta || null,
+            forwarded: !!message.forwarded,
+            location: message.location || null,
+            poll: message.poll || null,
             status: message.status || (message.seen ? "seen" : "sent"),
             seen: Boolean(message.seen || message.status === "seen"),
             incoming,
@@ -467,7 +670,7 @@ const DashboardLayout = () => {
           }),
         );
 
-        if (incoming && isChatVisibleToUser) {
+        if (isCurrentChat && incoming && isChatVisibleToUser && !isCallMessage) {
           socket.emit("mark_messages_seen", {
             conversation_id: data.conversation_id,
             user_id: current_user_id,
@@ -480,11 +683,35 @@ const DashboardLayout = () => {
           conversation_id: data.conversation_id,
           message,
           sender: data.sender,
-          is_current: isChatVisibleToUser,
+          participants: data.participants,
+          is_current:
+            isChatVisibleToUser ||
+            outgoing ||
+            (isCallMessage && message.callVerdict === "Accepted"),
         }),
       );
 
-      // Trigger notification & top pop-up for incoming message
+      if (isCallMessage) {
+        const hasConvInList = (conversations_ref.current || []).some(
+          (c) =>
+            c.id?.toString() === targetConvId ||
+            c._id?.toString() === targetConvId
+        );
+        if (!hasConvInList) {
+          dispatch(FetchDirectConversationsFromServer());
+        }
+      }
+
+      // For normal ended/declined call history items, avoid triggering a message chime/popup
+      const isMissedCallMsg =
+        isCallMessage &&
+        (message.callVerdict === "Missed" ||
+          String(message.text || "").toLowerCase().includes("missed"));
+      if (isCallMessage && !isMissedCallMsg) {
+        return;
+      }
+
+      // Trigger notification & top pop-up for incoming message (or missed call)
       if (incoming) {
         const senderConv = (conversations_ref.current || []).find(
           (c) =>
@@ -504,7 +731,12 @@ const DashboardLayout = () => {
           "";
 
         let contentPreview = message.text || "";
-        if (message.type === "Voice" || message.type === "Audio" || message.subtype === "voice") {
+        if (isMissedCallMsg) {
+          contentPreview =
+            resolvedCallType === "video"
+              ? "📹 Missed video call"
+              : "📞 Missed voice call";
+        } else if (message.type === "Voice" || message.type === "Audio" || message.subtype === "voice") {
           contentPreview = "🎤 Voice message";
         } else if (!contentPreview) {
           if (message.type === "Media" || message.subtype === "img") {
@@ -527,15 +759,25 @@ const DashboardLayout = () => {
           ) + (isChatVisibleToUser ? 0 : 1);
 
         if (!isMuted) {
-          // Play signature chime sound (native ringtone on Android, crystal chime on web)
-          playNotificationChime();
+          const hasAndroidBridge =
+            typeof window !== "undefined" &&
+            Boolean(window.AndroidNotificationBridge?.showNotificationWithBadge);
+          const hasNativeNotifPerm = hasAndroidBridge
+            ? Boolean(window.AndroidNotificationBridge?.hasPermission?.())
+            : false;
+          const nativeHandlesAlert =
+            !isChatVisibleToUser && hasAndroidBridge && hasNativeNotifPerm;
 
-          // Haptic vibration
-          if (typeof navigator !== "undefined" && navigator.vibrate) {
-            try {
-              navigator.vibrate([70, 40, 70]);
-            } catch {
-              // ignore
+          // Play Web chime & vibration unless Android's native notification channel handles it
+          if (!nativeHandlesAlert) {
+            playNotificationChime();
+
+            if (typeof navigator !== "undefined" && navigator.vibrate) {
+              try {
+                navigator.vibrate([70, 40, 70]);
+              } catch {
+                // ignore
+              }
             }
           }
 
@@ -557,9 +799,10 @@ const DashboardLayout = () => {
               body: contentPreview,
               icon: senderAvatar,
               conversation_id: data.conversation_id,
+              messageId: msgUniqueId || "",
               unreadCount: Math.max(1, convUnread),
               totalBadgeCount: Math.max(1, totalUnread),
-              playSound: false, // Already chimed above
+              playSound: nativeHandlesAlert,
               onClick: () => {
                 dispatch(SelectConversation({ room_id: data.conversation_id }));
                 navigate("/app");
@@ -655,15 +898,61 @@ const DashboardLayout = () => {
     });
 
     // Call notification helpers for mobile heads-up banners & ringtones
+    const getCallRoomId = (data) =>
+      (data?.roomID || data?.room_id || data?.call_id || "").toString().trim();
+
+    const pruneRoomMap = (map, maxAgeMs = 90000) => {
+      const now = Date.now();
+      for (const [k, ts] of map.entries()) {
+        if (now - ts > maxAgeMs) {
+          map.delete(k);
+        }
+      }
+      if (map.size > 100) {
+        const firstKey = map.keys().next().value;
+        if (firstKey) map.delete(firstKey);
+      }
+    };
+
+    const markCallRoomHandled = (roomId) => {
+      if (!roomId) return;
+      pruneRoomMap(handledCallRoomsRef.current);
+      handledCallRoomsRef.current.set(roomId, Date.now());
+      if (currentIncomingRoomRef.current === roomId) {
+        currentIncomingRoomRef.current = "";
+      }
+    };
+
+    const isCallRoomHandled = (roomId) => {
+      if (!roomId) return false;
+      pruneRoomMap(handledCallRoomsRef.current);
+      return handledCallRoomsRef.current.has(roomId);
+    };
+
     const triggerIncomingCallAlert = (data, callType) => {
       const fromUser = data?.from_user || {};
       const callerName =
         `${fromUser.firstName || ""} ${fromUser.lastName || ""}`.trim() ||
         data?.userName ||
+        data?.caller_name ||
         "Incoming Call";
-      const roomID = (data?.roomID || data?.call_id || "").toString();
-      const avatarUrl = fromUser.avatar || "";
-      const callerId = (fromUser._id || data?.streamID || "").toString();
+      const roomID = getCallRoomId(data);
+      const avatarUrl = fromUser.avatar || data?.caller_avatar || "";
+      const callerId = (
+        fromUser._id ||
+        data?.streamID ||
+        data?.caller_id ||
+        data?.from ||
+        ""
+      ).toString();
+
+      if (roomID) {
+        pruneRoomMap(alertedCallRoomsRef.current, 25000);
+        if (alertedCallRoomsRef.current.has(roomID)) {
+          return;
+        }
+        alertedCallRoomsRef.current.set(roomID, Date.now());
+      }
 
       // Native Android notification with heads-up banner, ringtone, and Answer/Decline buttons
       if (typeof window !== "undefined" && window.AndroidNotificationBridge?.showIncomingCall) {
@@ -675,34 +964,116 @@ const DashboardLayout = () => {
           callerId
         );
       } else {
-        // Fallback for web desktop notifications
+        // Fallback for web desktop notifications (persistent until answered/ended like WhatsApp)
         showOutsideNotification({
-          title: `Incoming ${callType === "video" ? "Video" : "Audio"} Call`,
+          title: `Incoming ${callType === "video" ? "Video" : "Voice"} Call`,
           body: `${callerName} is calling you...`,
           icon: avatarUrl,
+          tag: roomID ? `call_${roomID}` : "incoming_call",
+          renotify: true,
+          requireInteraction: true,
           playSound: true,
         });
       }
     };
 
-    const dismissIncomingCallAlert = () => {
-      if (typeof window !== "undefined" && window.AndroidNotificationBridge?.dismissIncomingCall) {
-        window.AndroidNotificationBridge.dismissIncomingCall();
+    const isAnyCallSessionActive = () =>
+      window.__activeCallSession === true ||
+      Boolean(window.__activeCallSession?.active);
+
+    const dismissIncomingCallAlert = (data) => {
+      const roomID = getCallRoomId(data);
+      const matchesCurrentIncoming =
+        !roomID ||
+        !currentIncomingRoomRef.current ||
+        currentIncomingRoomRef.current === roomID;
+
+      if (roomID) {
+        markCallRoomHandled(roomID);
+        alertedCallRoomsRef.current.delete(roomID);
       }
+
+      if (matchesCurrentIncoming) {
+        stopIncomingCallRingtone(true);
+      }
+
+      if (!isAnyCallSessionActive() && matchesCurrentIncoming) {
+        currentIncomingRoomRef.current = "";
+        dispatch(CloseAudioNotificationDialog());
+        dispatch(CloseVideoNotificationDialog());
+        dispatch(ResetAudioCallQueue());
+        dispatch(ResetVideoCallQueue());
+      }
+    };
+
+    const handleIncomingCallEvent = (data, callType) => {
+      if (!data) return;
+      const roomID = getCallRoomId(data);
+      const callerId = (
+        data?.from_user?._id ||
+        data?.caller_id ||
+        data?.from ||
+        data?.streamID ||
+        ""
+      ).toString();
+
+      if (callerId && user_id && callerId === user_id.toString()) {
+        return;
+      }
+
+      if (roomID && isCallRoomHandled(roomID)) {
+        return;
+      }
+
+      const isSessionActive = isAnyCallSessionActive();
+      const activeCallRoom = (window.__activeCallSession?.roomID || "").toString().trim();
+      const activeIncomingRoom = currentIncomingRoomRef.current;
+
+      if (isSessionActive && roomID && activeCallRoom && activeCallRoom === roomID) {
+        return;
+      }
+
+      const busyWithDifferentCall =
+        isSessionActive ||
+        (isCallActiveRef.current && (!activeIncomingRoom || (roomID && activeIncomingRoom !== roomID)));
+
+      if (busyWithDifferentCall) {
+        if (callerId) {
+          socket.emit(
+            callType === "video" ? "user_is_busy_video_call" : "user_is_busy_audio_call",
+            {
+              to: callerId,
+              from: user_id,
+              roomID,
+              call_id: roomID,
+            }
+          );
+        }
+        return;
+      }
+
+      if (roomID) {
+        currentIncomingRoomRef.current = roomID;
+      }
+
+      if (callType === "video") {
+        dispatch(PushToVideoCallQueue(data));
+      } else {
+        dispatch(PushToAudioCallQueue(data));
+      }
+      triggerIncomingCallAlert(data, callType);
     };
 
     // Incoming audio call notification
     socket.on("audio_call_notification", (data) => {
       console.log("AUDIO CALL NOTIFICATION RECEIVED:", data);
-      dispatch(PushToAudioCallQueue(data));
-      triggerIncomingCallAlert(data, "audio");
+      handleIncomingCallEvent(data, "audio");
     });
 
     // Incoming video call notification
     socket.on("video_call_notification", (data) => {
       console.log("VIDEO CALL NOTIFICATION RECEIVED:", data);
-      dispatch(PushToVideoCallQueue(data));
-      triggerIncomingCallAlert(data, "video");
+      handleIncomingCallEvent(data, "video");
     });
 
     // Dismiss incoming call notification when call is cancelled or missed
@@ -713,40 +1084,73 @@ const DashboardLayout = () => {
     socket.on("webrtc_call_ended", dismissIncomingCallAlert);
 
     // Handle Answer / Decline actions triggered directly from native Android notification bar
+    const emitOrQueueSocketEvent = (eventName, payload) => {
+      if (!socket) return;
+      if (socket.connected) {
+        socket.emit(eventName, payload);
+      } else {
+        socket.connect();
+        socket.once("connect", () => {
+          socket.emit(eventName, payload);
+        });
+      }
+    };
+
     const handleNativeCallAction = (event) => {
       const { action, roomId, callType, callerId, callerName } = event.detail || {};
       console.log("Native call action received from Android:", action, roomId, callType);
 
-      dismissIncomingCallAlert();
+      stopIncomingCallRingtone(true);
+
+      const safeRoomId = (roomId || "").toString().trim();
+      const safeCallerId = (callerId || "").toString().trim();
+      if (!safeRoomId) return;
 
       const callData = {
-        roomID: roomId,
-        call_id: roomId,
-        streamID: callerId,
+        roomID: safeRoomId,
+        call_id: safeRoomId,
+        streamID: safeCallerId,
+        from: safeCallerId,
         userID: user_id,
         userName: callerName || "Caller",
-        from_user: { _id: callerId, firstName: callerName || "Trackon", avatar: "" },
+        from_user: {
+          _id: safeCallerId,
+          firstName: callerName || "Trackon",
+          avatar: "",
+        },
+      };
+
+      const signalPayload = {
+        roomID: safeRoomId,
+        call_id: safeRoomId,
+        streamID: safeCallerId,
+        to: safeCallerId,
+        userID: user_id,
       };
 
       if (action === "answer") {
+        markCallRoomHandled(safeRoomId);
         if (callType === "video") {
           dispatch(PushToVideoCallQueue(callData));
           dispatch(UpdateVideoCallDialog({ state: true }));
-          socket?.emit("video_call_accepted", { roomID: roomId, call_id: roomId });
+          emitOrQueueSocketEvent("video_call_accepted", signalPayload);
         } else {
           dispatch(PushToAudioCallQueue(callData));
           dispatch(UpdateAudioCallDialog({ state: true }));
-          socket?.emit("audio_call_accepted", { roomID: roomId, call_id: roomId });
+          emitOrQueueSocketEvent("audio_call_accepted", signalPayload);
         }
       } else if (action === "decline") {
+        markCallRoomHandled(safeRoomId);
         if (callType === "video") {
           dispatch(ResetVideoCallQueue());
-          socket?.emit("video_call_denied", { roomID: roomId, call_id: roomId });
+          emitOrQueueSocketEvent("video_call_denied", signalPayload);
         } else {
           dispatch(ResetAudioCallQueue());
-          socket?.emit("audio_call_denied", { roomID: roomId, call_id: roomId });
+          emitOrQueueSocketEvent("audio_call_denied", signalPayload);
         }
       } else if (action === "open") {
+        if (isCallRoomHandled(safeRoomId)) return;
+        currentIncomingRoomRef.current = safeRoomId;
         if (callType === "video") {
           dispatch(PushToVideoCallQueue(callData));
         } else {
@@ -755,6 +1159,7 @@ const DashboardLayout = () => {
       }
     };
     window.addEventListener("native_call_action", handleNativeCallAction);
+    window.__dashboardReady = true;
 
     // Bridge Logged-in User State to Android Native for Persistent Background Service
     if (isLoggedIn && user_id) {
@@ -773,31 +1178,36 @@ const DashboardLayout = () => {
       const { conversation_id, text } = e.detail || {};
       if (!conversation_id || !text) return;
       const temp_id = "reply_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6);
-      socket.emit("text_message", {
+      const replyPayload = {
         conversation_id,
         message: text,
         temp_id,
-      });
-      dispatch(
-        AddDirectMessage({
-          id: temp_id,
-          temp_id,
-          type: "msg",
-          subtype: "Text",
-          message: text,
-          incoming: false,
-          outgoing: true,
-          created_at: new Date().toISOString(),
-          conversation_id,
-        })
-      );
+      };
+      if (socket.connected) {
+        socket.emit("text_message", replyPayload);
+      } else {
+        enqueueOutboxEvent("text_message", replyPayload);
+      }
+      const createdAt = new Date().toISOString();
+      const optimisticMsg = {
+        id: temp_id,
+        temp_id,
+        type: "Text",
+        subtype: "Text",
+        text,
+        message: text,
+        from: user_id,
+        incoming: false,
+        outgoing: true,
+        created_at: createdAt,
+        conversation_id,
+      };
+      dispatch(AddDirectMessage(optimisticMsg));
       dispatch(
         UpdateConversationOnNewMessage({
           conversation_id,
-          message: text,
-          time: new Date().toISOString(),
-          unread: 0,
-          outgoing: true,
+          message: optimisticMsg,
+          is_current: false,
         })
       );
       if (typeof window !== "undefined" && window.AndroidNotificationBridge?.clearConversationNotification) {
@@ -834,23 +1244,54 @@ const DashboardLayout = () => {
       }
     }
 
-    // Automatically re-sync and re-connect when user returns to app from home screen or other apps
+    // Automatically re-sync presence and conversations when user returns to app or switches away
     const handleVisibilityChange = () => {
+      const current_user_id = user_id || window.localStorage.getItem("user_id");
       if (document.visibilityState === "visible") {
-        if (socket && !socket.connected) {
-          socket.connect();
+        if (socket && !socket.connected && current_user_id) {
+          connectSocket(current_user_id);
         }
-        if (socket && user_id) {
-          socket.emit("user_connected", { user_id });
-          socket.emit("get_direct_conversations", { user_id }, (conversations) => {
+        if (socket && current_user_id) {
+          socket.emit("app_presence_changed", { user_id: current_user_id, status: "Online" });
+          socket.emit("user_connected", { user_id: current_user_id });
+          socket.emit("get_direct_conversations", { user_id: current_user_id }, (conversations) => {
             if (Array.isArray(conversations)) {
               dispatch(FetchDirectConversations({ conversations }));
             }
           });
         }
+      } else {
+        // App put in background / minimized
+        // Only set offline if no ongoing call is active
+        const hasActiveCall = Boolean(
+          window.__activeCallSession === true ||
+            window.__activeCallSession?.active ||
+            isCallActiveRef.current
+        );
+        if (!hasActiveCall && socket && current_user_id) {
+          socket.emit("app_presence_changed", { user_id: current_user_id, status: "Offline" });
+        }
       }
     };
+
+    const handleBeforeUnload = () => {
+      const current_user_id = user_id || window.localStorage.getItem("user_id");
+      if (socket && current_user_id) {
+        socket.emit("app_presence_changed", { user_id: current_user_id, status: "Offline" });
+      }
+    };
+
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handleBeforeUnload);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+
+    // Real-time user online/offline status updates across all connected devices
+    socket.on("user_status_changed", (data) => {
+      console.log("USER STATUS CHANGED:", data);
+      if (data?.user_id) {
+        dispatch(UpdateUserOnlineStatus(data));
+      }
+    });
 
     // New friend request received -> real-time notification + sound + refresh badge/list
     socket.on("new_friend_request", (data) => {
@@ -1014,6 +1455,16 @@ const DashboardLayout = () => {
       }
     });
 
+    socket.on("chat_states_updated", hydrateChatStates);
+    socket.on("groups_updated", () => {
+      fetchGroupsFromServer();
+    });
+    socket.on("call_history_updated", (data) => {
+      dispatch(FetchCallLogs());
+      dispatch(FetchDirectConversationsFromServer());
+      window.dispatchEvent(new CustomEvent("call_history_updated", { detail: data }));
+    });
+
     // Listen for service worker notification click navigation
     const handleServiceWorkerMessage = (event) => {
       if (event.data?.type === "SELECT_CONVERSATION" && event.data?.conversation_id) {
@@ -1049,13 +1500,20 @@ const DashboardLayout = () => {
       socket?.off("video_call_denied", dismissIncomingCallAlert);
       socket?.off("video_call_missed", dismissIncomingCallAlert);
       socket?.off("webrtc_call_ended", dismissIncomingCallAlert);
+      window.__dashboardReady = false;
       window.removeEventListener("native_call_action", handleNativeCallAction);
       window.removeEventListener("native_direct_reply", handleNativeDirectReply);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handleBeforeUnload);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      socket?.off("user_status_changed");
       clearInterval(bgMongoSyncInterval);
       socket?.off("new_status");
       socket?.off("status_deleted");
       socket?.off("status_viewed");
+      socket?.off("chat_states_updated");
+      socket?.off("groups_updated");
+      socket?.off("call_history_updated");
       socket?.off("messages_seen");
       socket?.off("messages_delivered");
     };
@@ -1093,12 +1551,14 @@ const DashboardLayout = () => {
 
 
 
-  // Show BottomNav on mobile when NOT inside an active chat conversation
+  // Show BottomNav and top swipe tabs only on top-level tabs outside active mobile chats/sidebars
+  const isMainTabs = isMainTabPathname(location.pathname);
   const isInsideChat =
-    location.pathname.toLowerCase().startsWith("/app") && room_id !== null;
+    isChatsTabPathname(location.pathname) &&
+    (room_id !== null || (!isDesktop && Boolean(sideBar?.open)));
 
   return (
-    <>
+    <SwipeTabsProvider>
       <Box
         sx={{
           display: "flex",
@@ -1131,7 +1591,11 @@ const DashboardLayout = () => {
           }}
         >
           <PullToRefresh onRefresh={handleRefreshApp}>
-            <Outlet />
+            {isMainTabs ? (
+              <SwipeableTabs swipeDisabled={isInsideChat} />
+            ) : (
+              <Outlet />
+            )}
           </PullToRefresh>
         </Box>
 
@@ -1182,7 +1646,20 @@ const DashboardLayout = () => {
           handleClose={handleCloseVideoDialog}
         />
       )}
-    </>
+
+      {/* Floating In-App PiP Mini Call Overlay */}
+      <CallMiniOverlay
+        active={open_audio_dialog || open_video_dialog}
+        callType={open_video_dialog ? "video" : "audio"}
+        partnerName={activeCallPartnerName}
+        onExpand={() => {
+          window.dispatchEvent(new CustomEvent("expand_active_call"));
+        }}
+        onEnd={() => {
+          window.dispatchEvent(new CustomEvent("end_active_call"));
+        }}
+      />
+    </SwipeTabsProvider>
   );
 };
 

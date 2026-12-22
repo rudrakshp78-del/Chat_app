@@ -27,7 +27,7 @@ export const decodeJwt = (token) => {
 export const isTokenExpiredOrNear = (token, thresholdSeconds = 60) => {
   if (!token) return true;
   const decoded = decodeJwt(token);
-  if (!decoded || !decoded.exp) return false;
+  if (!decoded || typeof decoded.exp !== 'number') return true;
   const currentTime = Date.now() / 1000;
   return decoded.exp - currentTime < thresholdSeconds;
 };
@@ -62,9 +62,13 @@ export const handleTokenExpired = (exp) => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ token: currentToken }),
         });
+        if (!response.ok) return;
         const data = await response.json();
         if (data?.token) {
           setSession(data.token);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('trackon_token_updated', { detail: { token: data.token } }));
+          }
         }
       }
     } catch (e) {
@@ -85,6 +89,7 @@ export const setSession = (accessToken) => {
       }
     } catch (e) {}
   } else if (typeof window !== 'undefined') {
+    clearTimeout(expiredTimer);
     window.localStorage.removeItem('accessToken');
     window.localStorage.removeItem('token');
   }

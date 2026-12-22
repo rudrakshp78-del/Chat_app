@@ -118,11 +118,21 @@ export const getNotificationPermission = () => {
       if (
         typeof window.AndroidNotificationBridge.hasPermission === "function"
       ) {
-        return window.AndroidNotificationBridge.hasPermission()
-          ? "granted"
-          : "default";
+        if (window.AndroidNotificationBridge.hasPermission()) {
+          return "granted";
+        }
+        if (
+          typeof window.AndroidNotificationBridge.getPermissionsStatus === "function"
+        ) {
+          const raw = window.AndroidNotificationBridge.getPermissionsStatus();
+          const parsed = typeof raw === "string" ? JSON.parse(raw) : raw || {};
+          if (parsed.notificationsPermanentlyDenied) {
+            return "denied";
+          }
+        }
+        return "default";
       }
-      return "granted";
+      return "default";
     } catch {
       // fallback
     }
@@ -205,10 +215,11 @@ export const playNotificationSong = () => {
   const soundEnabled = window.localStorage.getItem("chat_sound_enabled");
   if (soundEnabled === "false") return;
 
-  // 1. If running inside Android native app, play system notification chime directly
+  // 1. If running inside Android native app, play system notification chime ONLY (avoid double chime!)
   if (window.AndroidNotificationBridge?.playNotificationSound) {
     try {
       window.AndroidNotificationBridge.playNotificationSound();
+      return;
     } catch (e) {
       console.warn("Android native sound note:", e);
     }
@@ -251,21 +262,49 @@ export const requestNotificationPermission = async () => {
   if (window.AndroidNotificationBridge) {
     try {
       if (
+        typeof window.AndroidNotificationBridge.hasPermission === "function" &&
+        window.AndroidNotificationBridge.hasPermission()
+      ) {
+        playNotificationSong();
+        return true;
+      }
+
+      const waitForNativeUpdate = new Promise((resolve) => {
+        let settled = false;
+        const finish = (granted) => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener("native_permissions_updated", onUpdated);
+          clearTimeout(timer);
+          resolve(Boolean(granted));
+        };
+        const onUpdated = (e) => {
+          finish(e?.detail?.notifications ?? window.AndroidNotificationBridge?.hasPermission?.());
+        };
+        const timer = setTimeout(() => {
+          finish(window.AndroidNotificationBridge?.hasPermission?.());
+        }, 4000);
+        window.addEventListener("native_permissions_updated", onUpdated);
+      });
+
+      if (
+        typeof window.AndroidNotificationBridge.requestSinglePermission === "function"
+      ) {
+        window.AndroidNotificationBridge.requestSinglePermission("notifications");
+      } else if (
         typeof window.AndroidNotificationBridge.requestPermission === "function"
       ) {
         window.AndroidNotificationBridge.requestPermission();
       }
-      if (
-        typeof window.AndroidNotificationBridge.hasPermission === "function"
-      ) {
-        const granted = window.AndroidNotificationBridge.hasPermission();
-        if (granted) {
-          playNotificationSong();
-          return true;
-        }
+
+      const granted = await waitForNativeUpdate;
+      if (granted) {
+        playNotificationSong();
       }
+      return granted;
     } catch (e) {
       console.warn("Android native permission request note:", e);
+      return false;
     }
   }
 
@@ -352,9 +391,14 @@ export const showOutsideNotification = async ({
   body,
   icon,
   conversation_id,
+  messageId = "",
   unreadCount = 1,
   totalBadgeCount = 1,
   playSound = true,
+  tag,
+  renotify = true,
+  requireInteraction = false,
+  silent = false,
   onClick,
 }) => {
   if (typeof window === "undefined") {
@@ -363,30 +407,47 @@ export const showOutsideNotification = async ({
 
   const numUnread = Math.max(1, Number(unreadCount) || 1);
   const numBadge = Math.max(numUnread, Number(totalBadgeCount) || numUnread);
-
-  // Play notification chime and haptic feedback if enabled
-  if (playSound) {
-    playNotificationChime();
-  }
-  if (typeof navigator !== "undefined" && navigator.vibrate) {
-    try {
-      navigator.vibrate([80, 40, 80]);
-    } catch {
-      // ignore
-    }
-  }
+  const soundAllowed = window.localStorage.getItem("chat_sound_enabled") !== "false";
 
   // 1. Post to native Android system notification bar if running inside Android app
   if (typeof window !== "undefined" && window.AndroidNotificationBridge) {
     try {
+      const hasNativePerm =
+        typeof window.AndroidNotificationBridge.hasPermission === "function"
+          ? window.AndroidNotificationBridge.hasPermission()
+          : false;
+
+      if (!hasNativePerm) {
+        return false;
+      }
+
       if (window.AndroidNotificationBridge.showNotificationWithBadge) {
-        window.AndroidNotificationBridge.showNotificationWithBadge(
-          title || "Trackon",
-          body || "New message received",
-          conversation_id ? String(conversation_id) : "",
-          numUnread,
-          numBadge
-        );
+        // Note: Android WebView Java bridge methods always report .length === 0, so call 6-arg overload directly with fallback.
+        try {
+          window.AndroidNotificationBridge.showNotificationWithBadge(
+            title || "Trackon",
+            body || "New message received",
+            conversation_id ? String(conversation_id) : "",
+            numUnread,
+            numBadge,
+            messageId ? String(messageId) : ""
+          );
+        } catch {
+          if (messageId && window.AndroidNotificationBridge.markMessageNotified) {
+            const isNew = window.AndroidNotificationBridge.markMessageNotified(String(messageId));
+            if (!isNew) {
+              updateAppBadge(numBadge);
+              return true;
+            }
+          }
+          window.AndroidNotificationBridge.showNotificationWithBadge(
+            title || "Trackon",
+            body || "New message received",
+            conversation_id ? String(conversation_id) : "",
+            numUnread,
+            numBadge
+          );
+        }
         return true;
       } else if (window.AndroidNotificationBridge.showNotification) {
         window.AndroidNotificationBridge.showNotification(
@@ -398,6 +459,18 @@ export const showOutsideNotification = async ({
       }
     } catch (e) {
       console.warn("Android native notification post error:", e);
+    }
+  }
+
+  // Play notification chime and haptic feedback if enabled (Web / Desktop)
+  if (playSound && soundAllowed) {
+    playNotificationChime();
+  }
+  if (typeof navigator !== "undefined" && navigator.vibrate) {
+    try {
+      navigator.vibrate([80, 40, 80]);
+    } catch {
+      // ignore
     }
   }
 
@@ -433,9 +506,10 @@ export const showOutsideNotification = async ({
     body: displayBody,
     icon: notificationIcon,
     badge: "/logo192.png",
-    tag: conversation_id ? `chat_${conversation_id}` : "chat_msg",
-    renotify: true,
-    silent: false, // let system sound / chime play
+    tag: tag || (conversation_id ? `chat_${conversation_id}` : "chat_msg"),
+    renotify: Boolean(renotify),
+    requireInteraction: Boolean(requireInteraction),
+    silent: Boolean(silent || !soundAllowed), // let system sound / chime play when enabled
     data: {
       conversation_id,
       url: "/app",
@@ -554,16 +628,34 @@ export const clearConversationNotification = (conversationId) => {
 let callRingtoneInterval = null;
 let activeCallOscillators = [];
 
+export const stopWebRingtoneAudio = () => {
+  if (callRingtoneInterval) {
+    clearInterval(callRingtoneInterval);
+    callRingtoneInterval = null;
+  }
+  activeCallOscillators.forEach((osc) => {
+    try {
+      osc.stop();
+      osc.disconnect();
+    } catch (e) {}
+  });
+  activeCallOscillators = [];
+};
+
 export const playIncomingCallRingtone = () => {
   if (typeof window === "undefined") return;
-  stopIncomingCallRingtone();
+  // Stop any previous web oscillators WITHOUT dismissing native Android call notification
+  stopWebRingtoneAudio();
 
-  // If on native Android, MainActivity already plays the system ringtone.
-  // Synthesize dual-tone telephone ring for Webview / Web:
+  // On native Android, CallNotificationManager plays the native system ringtone & vibration
+  if (window.AndroidNotificationBridge?.showIncomingCall) {
+    return;
+  }
+
+  // Synthesize dual-tone telephone ring for Web / Desktop browsers using shared AudioContext
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
 
     const ring = () => {
       try {
@@ -600,21 +692,15 @@ export const playIncomingCallRingtone = () => {
   } catch (e) {}
 };
 
-export const stopIncomingCallRingtone = () => {
-  if (callRingtoneInterval) {
-    clearInterval(callRingtoneInterval);
-    callRingtoneInterval = null;
-  }
-  activeCallOscillators.forEach((osc) => {
-    try {
-      osc.stop();
-      osc.disconnect();
-    } catch (e) {}
-  });
-  activeCallOscillators = [];
+export const stopIncomingCallRingtone = (dismissNative = true) => {
+  stopWebRingtoneAudio();
 
-  // Also dismiss native call notification if active
-  if (typeof window !== "undefined" && window.AndroidNotificationBridge?.dismissIncomingCall) {
+  // Dismiss native call notification when explicitly requested
+  if (
+    dismissNative &&
+    typeof window !== "undefined" &&
+    window.AndroidNotificationBridge?.dismissIncomingCall
+  ) {
     try {
       window.AndroidNotificationBridge.dismissIncomingCall();
     } catch (e) {}

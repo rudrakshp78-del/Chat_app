@@ -13,16 +13,20 @@ import { CaretLeft, ImageSquare, LinkSimple, FileText } from "phosphor-react";
 import { useDispatch, useSelector } from "react-redux";
 import { UpdateSidebarType } from "../redux/slices/app";
 import { LinkMsg, DocMsg } from "./Conversation/MsgType";
+import FullScreenImageViewer from "./FullScreenImageViewer";
+import { fMessageTime } from "../utils/formatTime";
 
 const SharedMessages = () => {
   const theme = useTheme();
   const dispatch = useDispatch();
 
-  const { current_messages = [] } = useSelector(
+  const { current_messages = [], current_conversation } = useSelector(
     (state) => state.conversation.direct_chat
   );
 
   const [value, setValue] = React.useState(0);
+  const [openViewer, setOpenViewer] = React.useState(false);
+  const [viewerIndex, setViewerIndex] = React.useState(0);
 
   const handleChange = (event, newValue) => {
     setValue(newValue);
@@ -35,9 +39,35 @@ const SharedMessages = () => {
   const sharedMedia = React.useMemo(() => {
     return (current_messages || []).filter((m) => {
       const sub = (m?.subtype || "").toLowerCase();
-      return (sub === "img" || sub === "media") && (m?.img || m?.file || m?.fileUrl);
+      return (
+        (sub === "img" || sub === "media" || sub === "image") &&
+        (m?.img || m?.file || m?.fileUrl || m?.url)
+      );
     });
   }, [current_messages]);
+
+  const formattedMedia = React.useMemo(() => {
+    return sharedMedia.map((m) => {
+      const mediaSrc = m.file || m.img || m.fileUrl || m.url;
+      const formattedTime = fMessageTime(m.created_at || m.time);
+      const senderLabel = m.incoming
+        ? current_conversation?.name || "Contact"
+        : "You";
+      return {
+        id: m.id || m._id,
+        src: mediaSrc,
+        url: mediaSrc,
+        title:
+          m.fileName ||
+          m.message ||
+          (m.incoming ? current_conversation?.name || "Shared photo" : "You"),
+        subtitle: formattedTime ? `${senderLabel} • ${formattedTime}` : senderLabel,
+        timestamp: m.created_at || m.time,
+        sender: senderLabel,
+        caption: m.message || "",
+      };
+    });
+  }, [sharedMedia, current_conversation]);
 
   const sharedLinks = React.useMemo(() => {
     return (current_messages || []).filter((m) => {
@@ -137,13 +167,26 @@ const SharedMessages = () => {
                 return (
                   <Grid container spacing={2}>
                     {sharedMedia.map((el, index) => (
-                      <Grid item xs={4} key={el.id || index}>
+                      <Grid item xs={4} key={el.id || el._id || index}>
                         <Box
-                          component="a"
-                          href={el.img || el.file || el.fileUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          sx={{ display: "block" }}
+                          onClick={() => {
+                            setViewerIndex(index);
+                            setOpenViewer(true);
+                          }}
+                          sx={{
+                            display: "block",
+                            cursor: "pointer",
+                            overflow: "hidden",
+                            borderRadius: "8px",
+                            transition: "transform 0.15s ease, filter 0.15s ease",
+                            "&:hover": {
+                              transform: "scale(1.04)",
+                              filter: "brightness(0.92)",
+                            },
+                            "&:active": {
+                              transform: "scale(0.98)",
+                            },
+                          }}
                         >
                           <img
                             src={el.img || el.file || el.fileUrl}
@@ -152,7 +195,7 @@ const SharedMessages = () => {
                               width: "100%",
                               height: "80px",
                               objectFit: "cover",
-                              borderRadius: "8px",
+                              display: "block",
                             }}
                           />
                         </Box>
@@ -223,8 +266,34 @@ const SharedMessages = () => {
                 return null;
             }
           })()}
+
+          {/* Bottom Safe Area Spacer */}
+          <Box
+            sx={{
+              width: "100%",
+              height: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 28px)",
+                md: "16px",
+              },
+              minHeight: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 28px)",
+                md: "16px",
+              },
+              flexShrink: 0,
+            }}
+          />
         </Stack>
       </Stack>
+
+      {openViewer && (
+        <FullScreenImageViewer
+          open={openViewer}
+          onClose={() => setOpenViewer(false)}
+          src={formattedMedia[viewerIndex]?.src}
+          images={formattedMedia}
+          initialIndex={viewerIndex}
+        />
+      )}
     </Box>
   );
 };

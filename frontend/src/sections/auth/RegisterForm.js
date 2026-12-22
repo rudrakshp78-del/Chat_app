@@ -13,14 +13,32 @@ import {
   InputAdornment,
   Typography,
   LinearProgress,
+  ToggleButtonGroup,
+  ToggleButton,
+  FormControl,
+  Select,
+  MenuItem,
 } from "@mui/material";
 import { LoadingButton } from "@mui/lab";
 // components
 import FormProvider, { RHFTextField } from "../../components/hook-form";
-import { Check, Eye, EyeSlash, X } from "phosphor-react";
+import { Check, DeviceMobile, EnvelopeSimple, Eye, EyeSlash, X } from "phosphor-react";
 import { useDispatch, useSelector } from "react-redux";
 import { RegisterUser } from "../../redux/slices/auth";
 import { showSnackbar } from "../../redux/slices/app";
+
+const COUNTRY_CODES = [
+  { code: "+91", label: "IN (+91)" },
+  { code: "+1", label: "US/CA (+1)" },
+  { code: "+44", label: "UK (+44)" },
+  { code: "+971", label: "UAE (+971)" },
+  { code: "+61", label: "AU (+61)" },
+  { code: "+49", label: "DE (+49)" },
+  { code: "+33", label: "FR (+33)" },
+  { code: "+55", label: "BR (+55)" },
+  { code: "+62", label: "ID (+62)" },
+  { code: "+81", label: "JP (+81)" },
+];
 
 // ----------------------------------------------------------------------
 
@@ -29,16 +47,31 @@ export default function AuthRegisterForm() {
   const navigate = useNavigate();
   const { isLoading } = useSelector((state) => state.auth);
   const [showPassword, setShowPassword] = useState(false);
+  const [signupChannel, setSignupChannel] = useState("email");
+  const [countryCode, setCountryCode] = useState("+91");
   const isSubmittingRef = useRef(false);
   const lastTapRef = useRef(0);
 
   const RegisterSchema = Yup.object().shape({
     firstName: Yup.string().trim().required("First name is required"),
     lastName: Yup.string().trim().required("Last name is required"),
-    email: Yup.string()
-      .trim()
-      .required("Email is required")
-      .email("Email must be a valid email address"),
+    email:
+      signupChannel === "email"
+        ? Yup.string()
+            .trim()
+            .required("Email address is required")
+            .email("Email must be a valid email address")
+        : Yup.string().notRequired(),
+    phone:
+      signupChannel === "phone"
+        ? Yup.string()
+            .trim()
+            .required("Mobile number is required")
+            .test("valid-phone", "Enter a valid mobile number (7–15 digits)", (val) => {
+              const digits = String(val || "").replace(/\D/g, "");
+              return digits.length >= 7 && digits.length <= 15;
+            })
+        : Yup.string().notRequired(),
     password: Yup.string()
       .required("Password is required")
       .min(8, "Password must be at least 8 characters long")
@@ -54,6 +87,7 @@ export default function AuthRegisterForm() {
     firstName: "",
     lastName: "",
     email: "",
+    phone: "",
     password: "",
   };
 
@@ -95,8 +129,14 @@ export default function AuthRegisterForm() {
         document.activeElement.blur();
       }
 
-      // submit data to backend
-      const success = await dispatch(RegisterUser(data));
+      // submit data to backend with chosen OTP delivery channel
+      const success = await dispatch(
+        RegisterUser({
+          ...data,
+          signupChannel,
+          countryCode,
+        })
+      );
       if (success) {
         navigate("/auth/verify", { replace: true });
       }
@@ -117,6 +157,7 @@ export default function AuthRegisterForm() {
       formErrors.firstName?.message ||
       formErrors.lastName?.message ||
       formErrors.email?.message ||
+      formErrors.phone?.message ||
       formErrors.password?.message ||
       "Please fill in all required fields correctly";
     dispatch(showSnackbar({ severity: "warning", message: firstMsg }));
@@ -171,16 +212,99 @@ export default function AuthRegisterForm() {
           />
         </Stack>
 
-        <RHFTextField
-          name="email"
-          label="Email address"
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              handleSingleTapSubmit(e);
-            }
-          }}
-        />
+        {/* Signup Method Choice: Email Address or Mobile Number */}
+        <Box>
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            fontWeight={600}
+            display="block"
+            mb={0.75}
+          >
+            Choose how to sign up & receive your verification OTP:
+          </Typography>
+          <ToggleButtonGroup
+            fullWidth
+            exclusive
+            size="small"
+            value={signupChannel}
+            onChange={(_, next) => {
+              if (!next) return;
+              setSignupChannel(next);
+              methods.clearErrors(["email", "phone"]);
+            }}
+            sx={{
+              mb: 1.5,
+              "& .MuiToggleButton-root": {
+                textTransform: "none",
+                fontWeight: 600,
+                py: 0.9,
+              },
+            }}
+          >
+            <ToggleButton value="email">
+              <EnvelopeSimple size={18} style={{ marginRight: 6 }} />
+              Email Address
+            </ToggleButton>
+            <ToggleButton value="phone">
+              <DeviceMobile size={18} style={{ marginRight: 6 }} />
+              Mobile Number
+            </ToggleButton>
+          </ToggleButtonGroup>
+
+          {signupChannel === "email" ? (
+            <Stack spacing={0.5}>
+              <RHFTextField
+                name="email"
+                label="Email address"
+                placeholder="you@example.com"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleSingleTapSubmit(e);
+                  }
+                }}
+              />
+              <Typography variant="caption" color="text.secondary">
+                A 6-digit OTP will be sent to your email inbox.
+              </Typography>
+            </Stack>
+          ) : (
+            <Stack spacing={0.5}>
+              <Stack direction="row" spacing={1.25} alignItems="flex-start">
+                <FormControl sx={{ minWidth: 112 }}>
+                  <Select
+                    value={countryCode}
+                    onChange={(e) => setCountryCode(e.target.value)}
+                    sx={{ height: 56 }}
+                  >
+                    {COUNTRY_CODES.map((c) => (
+                      <MenuItem key={c.code} value={c.code}>
+                        {c.label}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+                <RHFTextField
+                  name="phone"
+                  label="Mobile number"
+                  type="tel"
+                  placeholder="9876543210"
+                  inputProps={{ inputMode: "tel" }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleSingleTapSubmit(e);
+                    }
+                  }}
+                />
+              </Stack>
+              <Typography variant="caption" color="text.secondary">
+                A 6-digit OTP will be sent via SMS text message to your phone.
+              </Typography>
+            </Stack>
+          )}
+        </Box>
 
         <Box>
           <RHFTextField
@@ -361,11 +485,6 @@ export default function AuthRegisterForm() {
         onMouseDown={(e) => {
           // Prevents focus-blur race condition on desktop
           e.preventDefault();
-        }}
-        onTouchStart={(e) => {
-          // On mobile / Android touchscreens, prevents the soft keyboard
-          // dismissal from swallowing this tap as a "close keyboard" gesture!
-          handleSingleTapSubmit(e);
         }}
         onClick={handleSingleTapSubmit}
         sx={{

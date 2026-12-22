@@ -112,14 +112,33 @@ const CreateStatusDialog = ({ open, handleClose, initialTab = 0 }) => {
   const handleImageSelect = (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
+    e.target.value = "";
 
-    // Check size limit: max 10MB
-    if (file.size > 10 * 1024 * 1024) {
-      alert("Image size should be less than 10MB");
+    if (!file.type || !file.type.startsWith("image/") || file.type === "image/svg+xml") {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: "Unsupported image format. Please pick PNG, JPEG, WEBP, or GIF.",
+        })
+      );
+      return;
+    }
+
+    // Check size limit: max 7.5 MB (matches backend decoded payload cap)
+    if (file.size > 7.5 * 1024 * 1024) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: "Image size must be less than 7.5 MB.",
+        })
+      );
       return;
     }
 
     const reader = new FileReader();
+    reader.onerror = () => {
+      dispatch(showSnackbar({ severity: "error", message: "Failed to read image file." }));
+    };
     reader.onload = () => {
       setImagePreview(reader.result);
     };

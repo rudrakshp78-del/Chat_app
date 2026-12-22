@@ -8,8 +8,8 @@ import MuiAlert from "@mui/material/Alert";
 import ThemeSettings from "./components/settings";
 import ThemeProvider from "./theme";
 import Router from "./routes";
+import ErrorBoundary from "./components/ErrorBoundary";
 import { closeSnackBar } from "./redux/slices/app";
-import { socket } from "./socket";
 
 const vertical = "bottom";
 const horizontal = "center";
@@ -26,11 +26,10 @@ function App() {
   );
 
   return (
-    <>
+    <ErrorBoundary>
       <ThemeProvider>
         <ThemeSettings>
-          {" "}
-          <Router />{" "}
+          <Router />
         </ThemeSettings>
       </ThemeProvider>
 
@@ -41,13 +40,11 @@ function App() {
           autoHideDuration={4000}
           key={vertical + horizontal}
           onClose={() => {
-            console.log("This is clicked");
             dispatch(closeSnackBar());
           }}
         >
           <Alert
             onClose={() => {
-              console.log("This is clicked");
               dispatch(closeSnackBar());
             }}
             severity={severity}
@@ -59,7 +56,7 @@ function App() {
       ) : (
         <></>
       )}
-    </>
+    </ErrorBoundary>
   );
 }
 

@@ -21,13 +21,27 @@ const getInitialCachedConversations = () => {
   }
 };
 
+const sanitizeConvForCache = (c) => {
+  if (!c) return c;
+  const img =
+    typeof c.img === "string" && c.img.startsWith("data:") && c.img.length > 4096
+      ? ""
+      : c.img;
+  const lastFile =
+    typeof c.last_msg_file === "string" && c.last_msg_file.startsWith("data:")
+      ? null
+      : c.last_msg_file;
+  return { ...c, img, last_msg_file: lastFile };
+};
+
 let saveCacheTimer = null;
 const saveCachedConversations = (conversations) => {
   if (typeof window === "undefined") return;
   try {
     const uid = window.localStorage.getItem("user_id");
     if (!uid || !Array.isArray(conversations)) return;
-    const snapshot = conversations.slice();
+    // Strip heavy base64 data URLs before persisting to localStorage to avoid 5MB quota overflow
+    const snapshot = conversations.map(sanitizeConvForCache);
     if (saveCacheTimer) clearTimeout(saveCacheTimer);
     saveCacheTimer = setTimeout(() => {
       try {
@@ -48,19 +62,46 @@ const formatMessageItem = (el, current_user_id) => {
   const fromId = (el.from?._id || el.from)?.toString();
   const outgoing = fromId === current_user_id?.toString();
   const incoming = !outgoing;
+  const rawType = el.type || el.subtype || "Text";
+  const isCall =
+    String(rawType).toLowerCase() === "call" ||
+    String(el.subtype || "").toLowerCase() === "call";
+  const inferredCallType =
+    el.callType ||
+    (String(el.text || el.message || "")
+      .toLowerCase()
+      .includes("video")
+      ? "video"
+      : "audio");
   return {
     id: el._id || el.id,
-    type: "msg",
-    subtype: el.type || el.subtype || "Text",
+    type: isCall ? "Call" : "msg",
+    subtype: isCall ? "Call" : rawType,
     message: el.text !== undefined ? el.text : el.message,
     file: el.file,
     fileName: el.fileName || "",
     duration: el.duration || 0,
+    callType: isCall ? inferredCallType : el.callType,
+    callVerdict: el.callVerdict || "",
+    callId: el.callId || "",
     song: el.song || null,
     reply: el.reply || "",
     starred: !!el.starred,
     reaction: el.reaction || "",
+    reactions: el.reactions || [],
     deleted: !!el.deleted,
+    edited: !!el.edited,
+    editedAt: el.editedAt || null,
+    pinned: !!el.pinned,
+    viewOnce: !!el.viewOnce,
+    viewedBy: el.viewedBy || [],
+    expiresAt: el.expiresAt || null,
+    encrypted: !!el.encrypted,
+    encryptionMeta: el.encryptionMeta || null,
+    forwarded: !!el.forwarded,
+    transcript: el.transcript || "",
+    location: el.location || null,
+    poll: el.poll || null,
     status: el.status || (el.seen ? "seen" : "sent"),
     seen: Boolean(el.seen || el.status === "seen"),
     incoming,
@@ -77,10 +118,28 @@ const getMessagePreview = (lastMsg, lastMsgOutgoing) => {
     return lastMsgOutgoing ? "You deleted this message" : "This message was deleted";
   }
   const msgType = (lastMsg.type || lastMsg.subtype || "").toLowerCase();
+  if (msgType === "call") {
+    const isVideo =
+      lastMsg.callType === "video" ||
+      String(lastMsg.text || lastMsg.message || "")
+        .toLowerCase()
+        .includes("video");
+    const icon = isVideo ? "📹" : "📞";
+    const label =
+      lastMsg.text || lastMsg.message || (isVideo ? "Video call" : "Voice call");
+    return `${icon} ${label}`;
+  }
   if (msgType === "voice" || msgType === "audio") {
     return "🎤 Voice message";
   }
+  if (
+    (typeof lastMsg.text === "string" && lastMsg.text.startsWith("e2ee:")) ||
+    (typeof lastMsg.message === "string" && lastMsg.message.startsWith("e2ee:"))
+  ) {
+    return "🔒 Encrypted message";
+  }
   if (lastMsg.text) return lastMsg.text;
+  if (lastMsg.message) return lastMsg.message;
   if (lastMsg.fileName) return `📎 ${lastMsg.fileName}`;
   if (
     lastMsg.file ||
@@ -469,54 +528,211 @@ const slice = createSlice({
     addDirectMessage(state, action) {
       const msg = action.payload?.message || action.payload;
       if (!msg) return;
+      const current_user_id =
+        typeof window !== "undefined" ? window.localStorage.getItem("user_id") : null;
+      const fromId = (msg.from?._id || msg.from)?.toString();
+      const toId = (msg.to?._id || msg.to)?.toString();
+      const computedOutgoing =
+        typeof msg.outgoing === "boolean"
+          ? msg.outgoing
+          : Boolean(fromId && current_user_id && fromId === current_user_id.toString());
+      const computedIncoming =
+        typeof msg.incoming === "boolean" ? msg.incoming : !computedOutgoing;
+
+      const rawType = msg.type || msg.subtype || "Text";
+      const isCall =
+        String(rawType).toLowerCase() === "call" ||
+        String(msg.subtype || "").toLowerCase() === "call";
+      const inferredCallType =
+        msg.callType ||
+        (String(msg.text || msg.message || "")
+          .toLowerCase()
+          .includes("video")
+          ? "video"
+          : "audio");
       const formattedMsg = {
         ...msg,
+        id: msg._id || msg.id,
+        type: isCall ? "Call" : "msg",
+        subtype: isCall ? "Call" : msg.subtype || rawType || "Text",
+        message: msg.message !== undefined ? msg.message : msg.text,
+        duration: msg.duration || 0,
+        callType: isCall ? inferredCallType : msg.callType,
+        callVerdict: msg.callVerdict || "",
+        callId: msg.callId || "",
+        incoming: computedIncoming,
+        outgoing: computedOutgoing,
+        from: fromId,
+        to: toId,
         status: msg.status || (msg.seen ? "seen" : "sent"),
         seen: Boolean(msg.seen || msg.status === "seen"),
         created_at: msg.created_at || msg.createdAt || new Date().toISOString(),
       };
-      const existsIndex = state.direct_chat.current_messages.findIndex(
-        (m) =>
-          (m.id && formattedMsg.id && String(m.id) === String(formattedMsg.id)) ||
-          (formattedMsg.temp_id && m.temp_id && m.temp_id === formattedMsg.temp_id) ||
-          (formattedMsg.temp_id && String(m.id) === String(formattedMsg.temp_id))
-      );
-      if (existsIndex !== -1) {
-        state.direct_chat.current_messages[existsIndex] = {
-          ...state.direct_chat.current_messages[existsIndex],
-          ...formattedMsg,
-          id: formattedMsg.id || formattedMsg._id || state.direct_chat.current_messages[existsIndex].id,
-          status: formattedMsg.status || "sent",
-        };
-      } else {
-        state.direct_chat.current_messages.push(formattedMsg);
-      }
-      const convId = (
+
+      const targetConvId = (
+        action.payload?.conversation_id ||
+        msg.conversation_id ||
         state.direct_chat.current_conversation?.id ||
         state.direct_chat.current_conversation?._id
       )?.toString();
-      if (convId) {
+
+      const activeConvId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id
+      )?.toString();
+      const isCurrentChat =
+        Boolean(action.payload?.is_current_chat) ||
+        Boolean(targetConvId && activeConvId && targetConvId === activeConvId) ||
+        (!targetConvId && !action.payload?.conversation_id);
+
+      const upsertIntoList = (list) => {
+        const arr = Array.isArray(list) ? [...list] : [];
+        const existsIndex = arr.findIndex(
+          (m) =>
+            (m.id && formattedMsg.id && String(m.id) === String(formattedMsg.id)) ||
+            (formattedMsg.temp_id && m.temp_id && m.temp_id === formattedMsg.temp_id) ||
+            (formattedMsg.temp_id && String(m.id) === String(formattedMsg.temp_id)) ||
+            (isCall && formattedMsg.callId && m.callId && String(m.callId) === String(formattedMsg.callId))
+        );
+        if (existsIndex !== -1) {
+          arr[existsIndex] = {
+            ...arr[existsIndex],
+            ...formattedMsg,
+            id: formattedMsg.id || formattedMsg._id || arr[existsIndex].id,
+            status: formattedMsg.status || "sent",
+          };
+        } else {
+          arr.push(formattedMsg);
+        }
+        return arr;
+      };
+
+      if (isCurrentChat) {
+        const nextCurrent = upsertIntoList(state.direct_chat.current_messages);
+        state.direct_chat.current_messages = nextCurrent;
+        if (targetConvId) {
+          if (!state.direct_chat.messages_by_conversation) {
+            state.direct_chat.messages_by_conversation = {};
+          }
+          state.direct_chat.messages_by_conversation[targetConvId] = nextCurrent;
+        }
+      } else if (targetConvId) {
         if (!state.direct_chat.messages_by_conversation) {
           state.direct_chat.messages_by_conversation = {};
         }
-        state.direct_chat.messages_by_conversation[convId] =
-          state.direct_chat.current_messages;
+        const existingCached = state.direct_chat.messages_by_conversation[targetConvId];
+        if (Array.isArray(existingCached)) {
+          state.direct_chat.messages_by_conversation[targetConvId] = upsertIntoList(existingCached);
+        }
+      }
+    },
+    mergeCallHistoryMessages(state, action) {
+      const { conversation_id, callMessages } = action.payload || {};
+      const convId = (
+        conversation_id ||
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id
+      )?.toString();
+      if (!convId || !Array.isArray(callMessages) || callMessages.length === 0) return;
+
+      const current_user_id =
+        typeof window !== "undefined" ? window.localStorage.getItem("user_id") : null;
+      const formattedCalls = callMessages.map((el) =>
+        formatMessageItem(el, current_user_id)
+      );
+
+      const mergeList = (existingList) => {
+        const merged = Array.isArray(existingList) ? [...existingList] : [];
+        let changed = false;
+
+        for (const callItem of formattedCalls) {
+          const callTime = new Date(callItem.created_at).getTime();
+          const alreadyExists = merged.some((m) => {
+            if (callItem.id && m.id && String(m.id) === String(callItem.id)) {
+              return true;
+            }
+            if (callItem.callId && m.callId && String(m.callId) === String(callItem.callId)) {
+              return true;
+            }
+            const isMCall =
+              m.type === "Call" || String(m.subtype || "").toLowerCase() === "call";
+            if (!isMCall) return false;
+            if (m.callType && callItem.callType && m.callType !== callItem.callType) {
+              return false;
+            }
+            const mTime = new Date(m.created_at).getTime();
+            return !isNaN(callTime) && !isNaN(mTime) && Math.abs(callTime - mTime) <= 20000;
+          });
+
+          if (!alreadyExists) {
+            merged.push(callItem);
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          merged.sort((a, b) => {
+            const tA = new Date(a.created_at).getTime();
+            const tB = new Date(b.created_at).getTime();
+            return (isNaN(tA) ? 0 : tA) - (isNaN(tB) ? 0 : tB);
+          });
+        }
+        return { merged, changed };
+      };
+
+      const activeConvId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id
+      )?.toString();
+
+      if (!state.direct_chat.messages_by_conversation) {
+        state.direct_chat.messages_by_conversation = {};
+      }
+
+      const sourceList =
+        activeConvId === convId
+          ? state.direct_chat.current_messages
+          : state.direct_chat.messages_by_conversation[convId] || [];
+
+      const { merged, changed } = mergeList(sourceList);
+      if (changed) {
+        state.direct_chat.messages_by_conversation[convId] = merged;
+        if (activeConvId === convId) {
+          state.direct_chat.current_messages = merged;
+        }
       }
     },
     markMessagesSeen(state, action) {
       const { conversation_id } = action.payload || {};
-      state.direct_chat.current_messages.forEach((m) => {
-        if (m.outgoing && (m.status !== "seen" || !m.seen)) {
-          m.status = "seen";
-          m.seen = true;
-        }
-      });
+      const targetId = conversation_id ? String(conversation_id) : "";
+      const activeId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id ||
+        ""
+      ).toString();
 
-      if (conversation_id && state.direct_chat.conversations) {
+      if (!targetId || activeId === targetId) {
+        state.direct_chat.current_messages.forEach((m) => {
+          if (m.outgoing && (m.status !== "seen" || !m.seen)) {
+            m.status = "seen";
+            m.seen = true;
+          }
+        });
+      }
+      if (targetId && Array.isArray(state.direct_chat.messages_by_conversation?.[targetId])) {
+        state.direct_chat.messages_by_conversation[targetId].forEach((m) => {
+          if (m.outgoing && (m.status !== "seen" || !m.seen)) {
+            m.status = "seen";
+            m.seen = true;
+          }
+        });
+      }
+
+      if (targetId && state.direct_chat.conversations) {
         const target = state.direct_chat.conversations.find(
           (c) =>
-            c.id?.toString() === conversation_id?.toString() ||
-            c._id?.toString() === conversation_id?.toString()
+            c.id?.toString() === targetId ||
+            c._id?.toString() === targetId
         );
         if (target) {
           if (target.unread > 0) target.unread = 0;
@@ -526,17 +742,33 @@ const slice = createSlice({
     },
     markMessagesDelivered(state, action) {
       const { conversation_id } = action.payload || {};
-      state.direct_chat.current_messages.forEach((m) => {
-        if (m.outgoing && m.status === "sent") {
-          m.status = "delivered";
-        }
-      });
+      const targetId = conversation_id ? String(conversation_id) : "";
+      const activeId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id ||
+        ""
+      ).toString();
 
-      if (conversation_id && state.direct_chat.conversations) {
+      if (!targetId || activeId === targetId) {
+        state.direct_chat.current_messages.forEach((m) => {
+          if (m.outgoing && m.status === "sent") {
+            m.status = "delivered";
+          }
+        });
+      }
+      if (targetId && Array.isArray(state.direct_chat.messages_by_conversation?.[targetId])) {
+        state.direct_chat.messages_by_conversation[targetId].forEach((m) => {
+          if (m.outgoing && m.status === "sent") {
+            m.status = "delivered";
+          }
+        });
+      }
+
+      if (targetId && state.direct_chat.conversations) {
         const target = state.direct_chat.conversations.find(
           (c) =>
-            c.id?.toString() === conversation_id?.toString() ||
-            c._id?.toString() === conversation_id?.toString()
+            c.id?.toString() === targetId ||
+            c._id?.toString() === targetId
         );
         if (target && target.last_msg_status === "sent") {
           target.last_msg_status = "delivered";
@@ -544,28 +776,41 @@ const slice = createSlice({
       }
     },
     updateConversationOnNewMessage(state, action) {
-      const { conversation_id, message, sender, is_current } = action.payload;
+      const { conversation_id, message, sender, participants, is_current } = action.payload;
       if (!conversation_id || !message) return;
 
       const current_user_id = window.localStorage.getItem("user_id");
       const isOutgoing = (message.from?._id || message.from)?.toString() === current_user_id?.toString();
       const previewText = getMessagePreview(message, isOutgoing);
       const msgTime = message.created_at || message.createdAt || new Date().toISOString();
+      const shouldResetUnread = Boolean(is_current || isOutgoing);
+      const msgIdStr = message._id || message.id ? String(message._id || message.id) : "";
+      const convKey = String(conversation_id);
+      const alreadyInConv =
+        msgIdStr &&
+        Array.isArray(state.direct_chat.messages_by_conversation?.[convKey]) &&
+        state.direct_chat.messages_by_conversation[convKey].filter(
+          (m) => String(m.id || m._id) === msgIdStr
+        ).length > 1;
 
       let targetConv = null;
       const otherConvs = [];
 
       (state.direct_chat.conversations || []).forEach((c) => {
         if (
-          c.id?.toString() === conversation_id?.toString() ||
-          c._id?.toString() === conversation_id?.toString()
+          c.id?.toString() === convKey ||
+          c._id?.toString() === convKey
         ) {
           targetConv = {
             ...c,
             msg: previewText,
             raw_time: msgTime,
             time: fChatListTime(msgTime),
-            unread: is_current ? 0 : (c.unread || 0) + 1,
+            unread: shouldResetUnread
+              ? 0
+              : alreadyInConv
+              ? c.unread || 0
+              : (c.unread || 0) + 1,
             last_msg_outgoing: isOutgoing,
             last_msg_status: message.status || (message.seen ? "seen" : "sent"),
             last_msg_file: message.file || message.img || message.url || null,
@@ -577,22 +822,45 @@ const slice = createSlice({
       });
 
       if (!targetConv) {
+        const otherParticipant = Array.isArray(participants)
+          ? participants.find(
+              (p) => (p?._id || p?.id || p)?.toString() !== current_user_id?.toString()
+            )
+          : null;
+        const senderId = (sender?._id || message.from?._id || message.from)?.toString();
+        const toId = (message.to?._id || message.to)?.toString();
+        const partnerId =
+          (otherParticipant?._id || otherParticipant?.id)?.toString() ||
+          (senderId && senderId !== current_user_id?.toString() ? senderId : toId);
+        const partnerName = otherParticipant
+          ? `${otherParticipant.firstName || ""} ${otherParticipant.lastName || ""}`.trim() || "Chat"
+          : senderId && senderId !== current_user_id?.toString()
+          ? sender?.name || "New Message"
+          : "Chat";
+        const partnerAvatar = otherParticipant
+          ? getAvatarUrl(otherParticipant.avatar, otherParticipant.firstName)
+          : senderId && senderId !== current_user_id?.toString()
+          ? sender?.avatar || ""
+          : "";
+
         targetConv = {
           id: conversation_id,
           _id: conversation_id,
-          user_id: (sender?._id || message.from?._id || message.from)?.toString(),
-          name: sender?.name || "New Message",
-          online: true,
-          img: sender?.avatar || "",
+          user_id: partnerId,
+          name: partnerName,
+          online: otherParticipant?.status === "Online",
+          img: partnerAvatar,
           msg: previewText,
           raw_time: msgTime,
           time: fChatListTime(msgTime),
-          unread: is_current ? 0 : 1,
+          unread: shouldResetUnread ? 0 : 1,
           last_msg_outgoing: isOutgoing,
           last_msg_status: message.status || (message.seen ? "seen" : "sent"),
           last_msg_file: message.file || message.img || message.url || null,
           last_msg_type: message.type || message.subtype || null,
           pinned: false,
+          about: otherParticipant?.about,
+          links: otherParticipant?.links || [],
         };
       }
 
@@ -620,75 +888,84 @@ const slice = createSlice({
       state.direct_chat.replying_to = null;
     },
     deleteDirectMessage(state, action) {
-      const { message_id, conversation_id, delete_for } = action.payload;
+      const { message_id, conversation_id, delete_for } = action.payload || {};
+      const convId = (
+        conversation_id ||
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id ||
+        ""
+      ).toString();
+      const activeId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id ||
+        ""
+      ).toString();
 
-      if (delete_for === "everyone") {
-        // WhatsApp style: mark message as deleted so bubble displays "This message was deleted"
-        state.direct_chat.current_messages = state.direct_chat.current_messages.map((m) => {
-          if (m.id?.toString() === message_id?.toString()) {
-            return {
-              ...m,
-              deleted: true,
-              message: "",
-              file: "",
-              reply: "",
-              reaction: "",
-            };
-          }
-          return m;
-        });
-      } else {
-        // Delete for me: remove message completely from current user's view
-        state.direct_chat.current_messages = state.direct_chat.current_messages.filter(
-          (m) => m.id?.toString() !== message_id?.toString()
-        );
+      const applyDelete = (list) => {
+        if (!Array.isArray(list)) return [];
+        if (delete_for === "everyone") {
+          return list.map((m) =>
+            m.id?.toString() === message_id?.toString()
+              ? { ...m, deleted: true, message: "", file: "", reply: "", reaction: "" }
+              : m
+          );
+        }
+        return list.filter((m) => m.id?.toString() !== message_id?.toString());
+      };
+
+      let updatedList = null;
+      if (!convId || activeId === convId) {
+        updatedList = applyDelete(state.direct_chat.current_messages);
+        state.direct_chat.current_messages = updatedList;
       }
 
-      const convId = conversation_id || state.direct_chat.current_conversation?.id;
       if (convId) {
         if (!state.direct_chat.messages_by_conversation) {
           state.direct_chat.messages_by_conversation = {};
         }
-        state.direct_chat.messages_by_conversation[String(convId)] =
-          state.direct_chat.current_messages;
-
-        const remainingMsgs = state.direct_chat.current_messages;
-        const lastMsg = remainingMsgs.length > 0 ? remainingMsgs[remainingMsgs.length - 1] : null;
-        let preview = "No messages yet";
-        if (lastMsg) {
-          if (lastMsg.deleted) {
-            preview = lastMsg.outgoing ? "You deleted this message" : "This message was deleted";
-          } else {
-            preview = lastMsg.message || (lastMsg.file ? "Attachment" : "No messages yet");
-          }
+        if (updatedList) {
+          state.direct_chat.messages_by_conversation[convId] = updatedList;
+        } else if (Array.isArray(state.direct_chat.messages_by_conversation[convId])) {
+          updatedList = applyDelete(state.direct_chat.messages_by_conversation[convId]);
+          state.direct_chat.messages_by_conversation[convId] = updatedList;
         }
 
-        state.direct_chat.conversations = state.direct_chat.conversations.map((c) => {
-          if (c.id?.toString() === convId?.toString()) {
-            return {
-              ...c,
+        if (updatedList) {
+          const lastMsg = updatedList.length > 0 ? updatedList[updatedList.length - 1] : null;
+          const preview = getMessagePreview(lastMsg, Boolean(lastMsg?.outgoing));
+          state.direct_chat.conversations = state.direct_chat.conversations.map((c) =>
+            c.id?.toString() === convId ? { ...c, msg: preview } : c
+          );
+          saveCachedConversations(state.direct_chat.conversations);
+          if (activeId === convId && state.direct_chat.current_conversation) {
+            state.direct_chat.current_conversation = {
+              ...state.direct_chat.current_conversation,
               msg: preview,
             };
           }
-          return c;
-        });
-        saveCachedConversations(state.direct_chat.conversations);
-        if (state.direct_chat.current_conversation?.id?.toString() === convId?.toString()) {
-          state.direct_chat.current_conversation = {
-            ...state.direct_chat.current_conversation,
-            msg: preview,
-          };
         }
       }
     },
     reactDirectMessage(state, action) {
-      const { message_id, reaction } = action.payload;
-      state.direct_chat.current_messages = state.direct_chat.current_messages.map((m) => {
-        if (m.id?.toString() === message_id?.toString()) {
-          return { ...m, reaction };
-        }
-        return m;
-      });
+      const { conversation_id, message_id, reaction } = action.payload || {};
+      const convId = conversation_id ? String(conversation_id) : "";
+      const activeId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id ||
+        ""
+      ).toString();
+      const applyReact = (list) =>
+        list.map((m) =>
+          m.id?.toString() === message_id?.toString() ? { ...m, reaction } : m
+        );
+      if (!convId || activeId === convId) {
+        state.direct_chat.current_messages = applyReact(state.direct_chat.current_messages);
+      }
+      if (convId && Array.isArray(state.direct_chat.messages_by_conversation?.[convId])) {
+        state.direct_chat.messages_by_conversation[convId] = applyReact(
+          state.direct_chat.messages_by_conversation[convId]
+        );
+      }
     },
     deleteDirectConversation(state, action) {
       const conversation_id = action.payload?.conversation_id;
@@ -753,13 +1030,25 @@ const slice = createSlice({
       }
     },
     starDirectMessage(state, action) {
-      const { message_id, starred } = action.payload;
-      state.direct_chat.current_messages = state.direct_chat.current_messages.map((m) => {
-        if (m.id?.toString() === message_id?.toString()) {
-          return { ...m, starred };
-        }
-        return m;
-      });
+      const { conversation_id, message_id, starred } = action.payload || {};
+      const convId = conversation_id ? String(conversation_id) : "";
+      const activeId = (
+        state.direct_chat.current_conversation?.id ||
+        state.direct_chat.current_conversation?._id ||
+        ""
+      ).toString();
+      const applyStar = (list) =>
+        list.map((m) =>
+          m.id?.toString() === message_id?.toString() ? { ...m, starred } : m
+        );
+      if (!convId || activeId === convId) {
+        state.direct_chat.current_messages = applyStar(state.direct_chat.current_messages);
+      }
+      if (convId && Array.isArray(state.direct_chat.messages_by_conversation?.[convId])) {
+        state.direct_chat.messages_by_conversation[convId] = applyStar(
+          state.direct_chat.messages_by_conversation[convId]
+        );
+      }
     },
     setSearchQuery(state, action) {
       state.direct_chat.search_query = action.payload.query;
@@ -773,6 +1062,29 @@ const slice = createSlice({
     closeSearch(state) {
       state.direct_chat.open_search = false;
       state.direct_chat.search_query = "";
+    },
+    updateUserOnlineStatus(state, action) {
+      const { user_id, status, online } = action.payload || {};
+      if (!user_id) return;
+      const uidStr = user_id.toString();
+      const isOnline = typeof online === "boolean" ? online : status === "Online";
+
+      state.direct_chat.conversations = (state.direct_chat.conversations || []).map((conv) => {
+        if (conv.user_id?.toString() === uidStr) {
+          return {
+            ...conv,
+            online: isOnline,
+          };
+        }
+        return conv;
+      });
+
+      if (state.direct_chat.current_conversation?.user_id?.toString() === uidStr) {
+        state.direct_chat.current_conversation = {
+          ...state.direct_chat.current_conversation,
+          online: isOnline,
+        };
+      }
     },
   },
   extraReducers: (builder) => {
@@ -936,10 +1248,25 @@ export const SetLoadingOlder = ({ conversation_id, isLoading }) => {
 
 export const AddDirectMessage = (message) => {
   return async (dispatch) => {
+    const payload =
+      message && message.message && message.conversation_id
+        ? message
+        : {
+            message,
+            conversation_id: message?.conversation_id,
+            is_current_chat: message?.is_current_chat,
+          };
+    dispatch(slice.actions.addDirectMessage(payload));
+  };
+};
+
+export const MergeCallHistoryMessages = ({ conversation_id, callMessages }) => {
+  return async (dispatch) => {
     dispatch(
-      slice.actions.addDirectMessage({
-        message,
-      }),
+      slice.actions.mergeCallHistoryMessages({
+        conversation_id,
+        callMessages,
+      })
     );
   };
 };
@@ -1019,6 +1346,12 @@ export const MarkMessagesSeen = (payload) => {
 export const MarkMessagesDelivered = (payload) => {
   return async (dispatch) => {
     dispatch(slice.actions.markMessagesDelivered(payload));
+  };
+};
+
+export const UpdateUserOnlineStatus = (payload) => {
+  return async (dispatch) => {
+    dispatch(slice.actions.updateUserOnlineStatus(payload));
   };
 };
 

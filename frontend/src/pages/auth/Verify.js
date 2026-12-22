@@ -5,12 +5,28 @@ import VerifyForm from "../../sections/auth/VerifyForm";
 
 const Verify = () => {
   const reduxEmail = useSelector((state) => state.auth.email);
+  const reduxPhone = useSelector((state) => state.auth.phone);
+  const reduxChannel = useSelector((state) => state.auth.verifyChannel);
+
+  const channel =
+    (typeof window !== "undefined"
+      ? window.localStorage.getItem("verify_channel")
+      : "") ||
+    reduxChannel ||
+    "email";
   const email =
     reduxEmail ||
     (typeof window !== "undefined"
       ? window.localStorage.getItem("verify_email")
       : "") ||
     "";
+  const phone =
+    reduxPhone ||
+    (typeof window !== "undefined"
+      ? window.localStorage.getItem("verify_phone")
+      : "") ||
+    "";
+  const isPhone = channel === "phone" || (!email && Boolean(phone));
 
   return (
     <>
@@ -19,7 +35,11 @@ const Verify = () => {
 
         <Stack direction={"row"} spacing={0.5}>
           <Typography variant="body2">
-            {email
+            {isPhone
+              ? phone
+                ? `Sent via SMS text message to ${phone}`
+                : "Please enter the 6-digit OTP sent via SMS to your mobile number."
+              : email
               ? `Sent to email (${email})`
               : "Please enter the OTP sent to your registered email."}
           </Typography>

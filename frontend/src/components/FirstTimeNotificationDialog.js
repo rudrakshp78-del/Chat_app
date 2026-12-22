@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   Dialog,
   DialogContent,
@@ -11,22 +11,38 @@ import {
   useTheme,
   alpha,
   IconButton,
+  Chip,
+  CircularProgress,
+  Alert,
 } from "@mui/material";
 import {
   BellRinging,
   SpeakerHigh,
-  ChatCircleDots,
+  VideoCamera,
+  Microphone,
+  ImageSquare,
+  PhoneCall,
+  BatteryCharging,
   X,
   CheckCircle,
+  ShieldCheck,
 } from "phosphor-react";
-import {
-  getNotificationPermission,
-  requestNotificationPermission,
-  playNotificationSong,
-  showOutsideNotification,
-} from "../utils/notification";
-import { useDispatch } from "react-redux";
+import { useDispatch, useSelector } from "react-redux";
 import { showSnackbar } from "../redux/slices/app";
+import {
+  getAllPermissionsStatus,
+  hasAnyPendingPermission,
+  isAndroidNativeApp,
+  openNativeAppSettings,
+  requestAllAppPermissions,
+  requestBatteryOptimizationPermission,
+  requestCameraPermission,
+  requestFullScreenIntentPermission,
+  requestMediaPermission,
+  requestMicrophonePermission,
+  requestSoundPermission,
+} from "../utils/permissions";
+import { requestNotificationPermission } from "../utils/notification";
 
 const Transition = React.forwardRef(function Transition(props, ref) {
   return <Slide direction="up" ref={ref} {...props} />;
@@ -35,68 +51,267 @@ const Transition = React.forwardRef(function Transition(props, ref) {
 export default function FirstTimeNotificationDialog() {
   const theme = useTheme();
   const dispatch = useDispatch();
+  const { isLoggedIn, user_id } = useSelector((state) => state.auth);
+
   const [open, setOpen] = useState(false);
+  const [requesting, setRequesting] = useState(false);
+  const [statuses, setStatuses] = useState({
+    camera: "prompt",
+    microphone: "prompt",
+    sound: "prompt",
+    notifications: "prompt",
+    media: "prompt",
+    fullScreenIntent: "unsupported",
+    batteryOptimization: "unsupported",
+  });
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-
-    const alreadyDecided =
-      window.localStorage.getItem("notification_prompt_decided") === "true";
-    const justRegistered =
-      window.localStorage.getItem("first_time_signup") === "true";
-    const permission = getNotificationPermission();
-
-    // Show if:
-    // 1) User just registered their account for the first time, OR
-    // 2) The user hasn't made a decision yet and permission is not granted
-    if ((justRegistered || !alreadyDecided) && permission !== "granted") {
-      const timer = setTimeout(() => {
-        setOpen(true);
-      }, 700);
-      return () => clearTimeout(timer);
-    }
+  const refreshStatuses = useCallback(async () => {
+    const next = await getAllPermissionsStatus();
+    setStatuses(next);
+    return next;
   }, []);
 
-  const handleAllow = async () => {
+  useEffect(() => {
+    if (typeof window === "undefined" || !isLoggedIn) return;
+
+    let cancelled = false;
+    let timer = null;
+
+    const evaluateOpen = async () => {
+      const current = await refreshStatuses();
+      if (cancelled) return;
+
+      const justRegistered =
+        window.localStorage.getItem("first_time_signup") === "true";
+      const showOnLogin =
+        window.localStorage.getItem("show_permissions_popup") === "true";
+      const alreadyDecided =
+        window.localStorage.getItem("permissions_prompt_decided") === "true" ||
+        window.localStorage.getItem("notification_prompt_decided") === "true";
+      const needsPermission = hasAnyPendingPermission(current);
+
+      if (justRegistered || (showOnLogin && needsPermission) || (!alreadyDecided && needsPermission)) {
+        timer = setTimeout(() => {
+          if (!cancelled) {
+            setOpen(true);
+          }
+        }, 500);
+      } else if (showOnLogin) {
+        window.localStorage.removeItem("show_permissions_popup");
+      }
+    };
+
+    evaluateOpen();
+
+    const handleNativePermUpdated = () => {
+      refreshStatuses();
+    };
+    const handleOpenDialogManually = () => {
+      refreshStatuses();
+      setOpen(true);
+    };
+
+    window.addEventListener("native_permissions_updated", handleNativePermUpdated);
+    window.addEventListener("open_app_permissions_dialog", handleOpenDialogManually);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      window.removeEventListener("native_permissions_updated", handleNativePermUpdated);
+      window.removeEventListener("open_app_permissions_dialog", handleOpenDialogManually);
+    };
+  }, [isLoggedIn, user_id, refreshStatuses]);
+
+  const markFlagsHandled = () => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem("permissions_prompt_decided", "true");
+    window.localStorage.setItem("notification_prompt_decided", "true");
+    window.localStorage.removeItem("first_time_signup");
+    window.localStorage.removeItem("show_permissions_popup");
+  };
+
+  const handleAllowAll = async () => {
+    setRequesting(true);
     try {
-      window.localStorage.setItem("notification_prompt_decided", "true");
-      window.localStorage.removeItem("first_time_signup");
-      window.localStorage.setItem("chat_sound_enabled", "true");
+      markFlagsHandled();
+      const updated = await requestAllAppPermissions();
+      setStatuses(updated);
 
-      // Request system permissions (native Android + Web)
-      await requestNotificationPermission();
-
-      // Play pleasant notification musical chime song
-      playNotificationSong();
-
-      // Send initial test confirmation notification to notification bar
-      showOutsideNotification({
-        title: "Trackon 🔔🎵",
-        body: "Notifications and sound alerts are enabled! You will now receive alerts on your notification bar.",
-      });
-
+      const allOk = !hasAnyPendingPermission(updated);
       dispatch(
         showSnackbar({
-          severity: "success",
-          message: "Notification bar alerts and sound enabled!",
+          severity: allOk ? "success" : "info",
+          message: allOk
+            ? "All permissions enabled! Camera, mic, sounds & alerts are ready."
+            : "Permissions updated! You can allow any remaining ones anytime.",
         })
       );
+
+      if (allOk) {
+        setOpen(false);
+      }
     } catch (e) {
-      console.error("handleAllow error:", e);
+      console.error("handleAllowAll error:", e);
     } finally {
-      setOpen(false);
+      setRequesting(false);
+    }
+  };
+
+  const handleRequestSingle = async (key) => {
+    setRequesting(true);
+    try {
+      if (key === "camera") {
+        await requestCameraPermission();
+      } else if (key === "microphone") {
+        await requestMicrophonePermission();
+      } else if (key === "sound") {
+        requestSoundPermission();
+      } else if (key === "notifications") {
+        await requestNotificationPermission();
+      } else if (key === "media") {
+        requestMediaPermission();
+      } else if (key === "fullScreenIntent") {
+        await requestFullScreenIntentPermission();
+      } else if (key === "batteryOptimization") {
+        await requestBatteryOptimizationPermission();
+      }
+      await refreshStatuses();
+    } finally {
+      setRequesting(false);
     }
   };
 
   const handleDismiss = () => {
-    window.localStorage.setItem("notification_prompt_decided", "true");
-    window.localStorage.removeItem("first_time_signup");
+    markFlagsHandled();
     setOpen(false);
   };
 
   if (!open) return null;
 
   const isLight = theme.palette.mode === "light";
+  const allGranted = !hasAnyPendingPermission(statuses);
+  const anyDenied = Object.values(statuses).some((v) => v === "denied");
+
+  const permissionItems = [
+    {
+      key: "camera",
+      title: "Camera",
+      subtitle: "Video calls, taking photos, status & QR linking",
+      icon: <VideoCamera size={20} weight="duotone" />,
+      color: "#3B82F6",
+      status: statuses.camera,
+    },
+    {
+      key: "microphone",
+      title: "Microphone",
+      subtitle: "Voice calls, video audio & voice messages",
+      icon: <Microphone size={20} weight="duotone" />,
+      color: "#EF4444",
+      status: statuses.microphone,
+    },
+    {
+      key: "sound",
+      title: "Sounds & Ringtones",
+      subtitle: "Incoming call ringtones & message chime alerts",
+      icon: <SpeakerHigh size={20} weight="duotone" />,
+      color: "#00A884",
+      status: statuses.sound,
+    },
+    {
+      key: "notifications",
+      title: "Notifications",
+      subtitle: "Instant message & call alerts on your screen",
+      icon: <BellRinging size={20} weight="duotone" />,
+      color: "#F59E0B",
+      status: statuses.notifications,
+    },
+    {
+      key: "media",
+      title: "Photos, Videos & Files",
+      subtitle: "Share media, documents & save downloads",
+      icon: <ImageSquare size={20} weight="duotone" />,
+      color: "#8B5CF6",
+      status: statuses.media,
+    },
+    ...(isAndroidNativeApp()
+      ? [
+          {
+            key: "fullScreenIntent",
+            title: "Lock-Screen Call Popups",
+            subtitle: "Show incoming call screen when phone is locked",
+            icon: <PhoneCall size={20} weight="duotone" />,
+            color: "#10B981",
+            status: statuses.fullScreenIntent,
+          },
+          {
+            key: "batteryOptimization",
+            title: "Unrestricted Background Alerts",
+            subtitle: "Keep calls and messages arriving reliably in background",
+            icon: <BatteryCharging size={20} weight="duotone" />,
+            color: "#06B6D4",
+            status: statuses.batteryOptimization,
+          },
+        ]
+      : []),
+  ];
+
+  const renderStatusBadge = (item) => {
+    if (item.status === "granted") {
+      return (
+        <Chip
+          size="small"
+          icon={<CheckCircle size={14} weight="fill" />}
+          label="Allowed"
+          sx={{
+            height: 24,
+            fontSize: "0.7rem",
+            fontWeight: 700,
+            bgcolor: alpha("#00A884", 0.14),
+            color: "#00A884",
+            "& .MuiChip-icon": { color: "#00A884" },
+          }}
+        />
+      );
+    }
+    if (item.status === "unavailable") {
+      return (
+        <Chip
+          size="small"
+          label="No Device"
+          sx={{ height: 24, fontSize: "0.7rem", fontWeight: 600 }}
+        />
+      );
+    }
+    if (item.status === "unsupported") {
+      return (
+        <Chip
+          size="small"
+          label="N/A"
+          sx={{ height: 24, fontSize: "0.7rem", fontWeight: 600 }}
+        />
+      );
+    }
+    return (
+      <Button
+        size="small"
+        variant={item.status === "denied" ? "outlined" : "contained"}
+        color={item.status === "denied" ? "error" : "primary"}
+        disabled={requesting}
+        onClick={() => handleRequestSingle(item.key)}
+        sx={{
+          minWidth: 64,
+          height: 26,
+          px: 1.2,
+          fontSize: "0.7rem",
+          fontWeight: 700,
+          textTransform: "none",
+          borderRadius: 1.5,
+        }}
+      >
+        {item.status === "denied" ? "Retry" : "Allow"}
+      </Button>
+    );
+  };
 
   return (
     <Dialog
@@ -109,9 +324,10 @@ export default function FirstTimeNotificationDialog() {
       PaperProps={{
         sx: {
           borderRadius: 3.5,
-          p: { xs: 2.5, sm: 3 },
+          p: { xs: 2.25, sm: 2.75 },
           position: "relative",
           overflow: "hidden",
+          maxHeight: "90vh",
           boxShadow: "0 16px 48px rgba(0, 0, 0, 0.28)",
           background: isLight
             ? "linear-gradient(180deg, #FFFFFF 0%, #F8FAFF 100%)"
@@ -124,8 +340,8 @@ export default function FirstTimeNotificationDialog() {
         onClick={handleDismiss}
         sx={{
           position: "absolute",
-          top: 14,
-          right: 14,
+          top: 12,
+          right: 12,
           color: "text.secondary",
           bgcolor: (t) => alpha(t.palette.text.primary, 0.05),
           "&:hover": {
@@ -137,37 +353,24 @@ export default function FirstTimeNotificationDialog() {
         <X size={18} />
       </IconButton>
 
-      <DialogContent sx={{ p: 0, pt: 1, textAlign: "center" }}>
-        {/* Animated Bell with Pulsing Ring & Musical Soundwaves */}
+      <DialogContent sx={{ p: 0, pt: 0.5, overflowY: "auto" }}>
+        {/* Header Icon */}
         <Box
           sx={{
-            width: 72,
-            height: 72,
+            width: 64,
+            height: 64,
             borderRadius: "50%",
             mx: "auto",
-            mb: 2,
+            mb: 1.5,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             background: `linear-gradient(135deg, ${theme.palette.primary.main} 0%, #00A884 100%)`,
             color: "#ffffff",
-            boxShadow: `0 8px 24px ${alpha(theme.palette.primary.main, 0.4)}`,
-            position: "relative",
-            animation: "pulseRing 2.2s infinite ease-in-out",
-            "@keyframes pulseRing": {
-              "0%": {
-                boxShadow: `0 0 0 0 ${alpha(theme.palette.primary.main, 0.45)}`,
-              },
-              "70%": {
-                boxShadow: `0 0 0 16px ${alpha(theme.palette.primary.main, 0)}`,
-              },
-              "100%": {
-                boxShadow: `0 0 0 0 ${alpha(theme.palette.primary.main, 0)}`,
-              },
-            },
+            boxShadow: `0 8px 24px ${alpha(theme.palette.primary.main, 0.35)}`,
           }}
         >
-          <BellRinging size={36} weight="fill" />
+          <ShieldCheck size={32} weight="fill" />
         </Box>
 
         <Typography
@@ -175,113 +378,110 @@ export default function FirstTimeNotificationDialog() {
           sx={{
             fontWeight: 800,
             letterSpacing: "-0.5px",
-            mb: 1,
+            mb: 0.75,
+            textAlign: "center",
             color: "text.primary",
           }}
         >
-          Turn on Notifications
+          Allow App Permissions
         </Typography>
 
         <Typography
           variant="body2"
           color="text.secondary"
-          sx={{ lineHeight: 1.5, mb: 3, px: 1 }}
+          sx={{ lineHeight: 1.45, mb: 2.25, px: 0.5, textAlign: "center" }}
         >
-          Never miss a message! Allow notifications to receive instant alerts on your
-          notification bar with pleasant sound when friends text or call.
+          Enable camera, microphone, sounds, and notifications for smooth voice calls, video calls, and instant chat alerts.
         </Typography>
 
-        {/* Feature List */}
-        <Stack spacing={1.5} sx={{ textAlign: "left", mb: 3 }}>
-          <Stack direction="row" alignItems="center" spacing={1.5}>
-            <Box
+        {/* All Permissions List */}
+        <Stack spacing={1.25} sx={{ textAlign: "left", mb: 2 }}>
+          {permissionItems.map((item) => (
+            <Stack
+              key={item.key}
+              direction="row"
+              alignItems="center"
+              justifyContent="space-between"
+              spacing={1.25}
               sx={{
-                width: 36,
-                height: 36,
-                minWidth: 36,
+                p: 1.15,
                 borderRadius: 2,
-                bgcolor: alpha(theme.palette.primary.main, 0.1),
-                color: theme.palette.primary.main,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
+                bgcolor: isLight
+                  ? "#FFFFFF"
+                  : alpha(theme.palette.background.paper, 0.65),
+                border: `1px solid ${theme.palette.divider}`,
               }}
             >
-              <ChatCircleDots size={20} weight="duotone" />
-            </Box>
-            <Box>
-              <Typography variant="subtitle2" fontWeight={700}>
-                Notification Bar Alerts
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                See incoming messages right in your system status bar.
-              </Typography>
-            </Box>
-          </Stack>
+              <Stack direction="row" alignItems="center" spacing={1.25} sx={{ minWidth: 0, flex: 1 }}>
+                <Box
+                  sx={{
+                    width: 36,
+                    height: 36,
+                    minWidth: 36,
+                    borderRadius: 2,
+                    bgcolor: alpha(item.color, 0.12),
+                    color: item.color,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  {item.icon}
+                </Box>
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography variant="subtitle2" fontWeight={700} noWrap>
+                    {item.title}
+                  </Typography>
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ display: "block", lineHeight: 1.25 }}
+                  >
+                    {item.subtitle}
+                  </Typography>
+                </Box>
+              </Stack>
 
-          <Stack direction="row" alignItems="center" spacing={1.5}>
-            <Box
-              sx={{
-                width: 36,
-                height: 36,
-                minWidth: 36,
-                borderRadius: 2,
-                bgcolor: alpha("#00A884", 0.12),
-                color: "#00A884",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <SpeakerHigh size={20} weight="duotone" />
-            </Box>
-            <Box>
-              <Typography variant="subtitle2" fontWeight={700}>
-                Melodic Chime on Message
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                Plays a pleasant musical chime tone on incoming notifications.
-              </Typography>
-            </Box>
-          </Stack>
-
-          <Stack direction="row" alignItems="center" spacing={1.5}>
-            <Box
-              sx={{
-                width: 36,
-                height: 36,
-                minWidth: 36,
-                borderRadius: 2,
-                bgcolor: alpha("#7635dc", 0.12),
-                color: "#7635dc",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <CheckCircle size={20} weight="duotone" />
-            </Box>
-            <Box>
-              <Typography variant="subtitle2" fontWeight={700}>
-                Always in Control
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                You can change sounds or mute chats anytime in Settings.
-              </Typography>
-            </Box>
-          </Stack>
+              <Box sx={{ flexShrink: 0 }}>{renderStatusBadge(item)}</Box>
+            </Stack>
+          ))}
         </Stack>
+
+        {anyDenied && (
+          <Alert severity="warning" sx={{ mb: 1.75, py: 0.5, fontSize: "0.78rem" }}>
+            Some permissions are blocked by your device/browser.{" "}
+            {isAndroidNativeApp() ? (
+              <Button
+                size="small"
+                color="inherit"
+                onClick={openNativeAppSettings}
+                sx={{ textTransform: "none", fontWeight: 700, p: 0, ml: 0.5, minWidth: 0 }}
+              >
+                Open App Settings
+              </Button>
+            ) : (
+              "Click the lock/site-settings icon in your browser bar to allow them."
+            )}
+          </Alert>
+        )}
       </DialogContent>
 
-      <DialogActions sx={{ p: 0, flexDirection: "column", gap: 1 }}>
+      <DialogActions sx={{ p: 0, pt: 0.5, flexDirection: "column", gap: 0.75 }}>
         <Button
           fullWidth
           variant="contained"
           size="large"
-          startIcon={<BellRinging size={20} weight="bold" />}
-          onClick={handleAllow}
+          disabled={requesting}
+          startIcon={
+            requesting ? (
+              <CircularProgress size={18} color="inherit" />
+            ) : (
+              <CheckCircle size={20} weight="bold" />
+            )
+          }
+          onClick={allGranted ? handleDismiss : handleAllowAll}
           sx={{
-            py: 1.4,
+            py: 1.3,
             borderRadius: 2.5,
             fontWeight: 700,
             fontSize: "0.95rem",
@@ -293,25 +493,32 @@ export default function FirstTimeNotificationDialog() {
             },
           }}
         >
-          Allow Notifications
+          {requesting
+            ? "Requesting Permissions..."
+            : allGranted
+            ? "All Set — Continue"
+            : "Allow All Permissions"}
         </Button>
 
-        <Button
-          fullWidth
-          variant="text"
-          size="medium"
-          onClick={handleDismiss}
-          sx={{
-            color: "text.secondary",
-            textTransform: "none",
-            fontWeight: 600,
-            "&:hover": {
-              bgcolor: (t) => alpha(t.palette.text.primary, 0.05),
-            },
-          }}
-        >
-          Maybe Later
-        </Button>
+        {!allGranted && (
+          <Button
+            fullWidth
+            variant="text"
+            size="medium"
+            disabled={requesting}
+            onClick={handleDismiss}
+            sx={{
+              color: "text.secondary",
+              textTransform: "none",
+              fontWeight: 600,
+              "&:hover": {
+                bgcolor: (t) => alpha(t.palette.text.primary, 0.05),
+              },
+            }}
+          >
+            Maybe Later
+          </Button>
+        )}
       </DialogActions>
     </Dialog>
   );

@@ -17,17 +17,22 @@ import {
   PhoneDisconnect,
   SpeakerHigh,
   SpeakerSlash,
+  PictureInPicture,
 } from "phosphor-react";
 import { useDispatch, useSelector } from "react-redux";
 import { socket } from "../../../socket";
 import { ResetAudioCallQueue } from "../../../redux/slices/audioCall";
-import { showSnackbar } from "../../../redux/slices/app";
+import { FetchCallLogs, showSnackbar } from "../../../redux/slices/app";
+import { getSavedToken, isTokenExpiredOrNear, setSession } from "../../../utils/jwt";
+import { refreshTokenNow } from "../../../utils/axios";
+import { BASE_URL } from "../../../config";
 import getAvatarUrl, { DEFAULT_USER_AVATAR } from "../../../utils/getAvatarUrl";
 import {
-  ICE_SERVERS,
+  getEffectiveIceServers,
   formatCallDuration,
   resolveCallParticipants,
 } from "../../../utils/webrtcConfig";
+import { stopIncomingCallRingtone } from "../../../utils/notification";
 
 const Transition = React.forwardRef(function Transition(props, ref) {
   return <Slide direction="up" ref={ref} {...props} />;
@@ -51,12 +56,13 @@ const CallDialog = ({ open, handleClose }) => {
   const makingOfferRef = useRef(false);
   const offerReceivedRef = useRef(false);
   const isCleaningUpRef = useRef(false);
+  const isConnectedRef = useRef(false);
   const peerReadyIntervalRef = useRef(null);
   const callTimerRef = useRef(null);
   const durationIntervalRef = useRef(null);
 
   const [isMuted, setIsMuted] = useState(false);
-  const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(false); // Initially false (Earpiece mode)
   const [remoteMuted, setRemoteMuted] = useState(false);
   const [callStatus, setCallStatus] = useState(
     incoming ? "Connecting..." : "Calling..."
@@ -76,6 +82,57 @@ const CallDialog = ({ open, handleClose }) => {
     ? "Caller"
     : "Friend";
   const otherUserAvatar = otherUser?.avatar;
+
+  const [isPipMode, setIsPipMode] = useState(false);
+
+  // Notify Android native bridge of active audio call session (shows ongoing notification, keeps CPU/mic awake)
+  useEffect(() => {
+    if (open && roomID) {
+      if (typeof window !== "undefined") {
+        window.__activeCallSession = {
+          roomID: String(roomID),
+          type: "audio",
+          active: true,
+        };
+      }
+      if (incoming) {
+        stopIncomingCallRingtone(true);
+      }
+      try {
+        window.AndroidNotificationBridge?.startCallSession(false, roomID, otherUserName);
+      } catch (e) {}
+    }
+    return () => {
+      if (typeof window !== "undefined" && window.__activeCallSession?.roomID === String(roomID)) {
+        window.__activeCallSession = null;
+      }
+      try {
+        window.AndroidNotificationBridge?.endCallSession();
+      } catch (e) {}
+    };
+  }, [open, roomID, otherUserName, incoming]);
+
+  // Listen for Picture-in-Picture mode changes from Android native activity
+  useEffect(() => {
+    const handlePipChange = (e) => {
+      const inPip = !!e?.detail?.isInPip;
+      setIsPipMode(inPip);
+    };
+    window.addEventListener("pip_mode_changed", handlePipChange);
+    return () => {
+      window.removeEventListener("pip_mode_changed", handlePipChange);
+    };
+  }, []);
+
+  const handleEnterPip = () => {
+    try {
+      if (window.AndroidNotificationBridge?.enterPipMode) {
+        window.AndroidNotificationBridge.enterPipMode();
+      }
+    } catch (e) {
+      console.warn("Manual enterPipMode error:", e);
+    }
+  };
 
   // Send WebRTC signal over both dedicated event and compatible call event
   const sendSignal = useCallback(
@@ -137,6 +194,9 @@ const CallDialog = ({ open, handleClose }) => {
     remoteStreamRef.current = null;
 
     if (pcRef.current) {
+      if (typeof window !== "undefined" && window.__activePeerConnection === pcRef.current) {
+        window.__activePeerConnection = null;
+      }
       try {
         pcRef.current.onicecandidate = null;
         pcRef.current.ontrack = null;
@@ -150,6 +210,13 @@ const CallDialog = ({ open, handleClose }) => {
     iceCandidatesQueueRef.current = [];
     makingOfferRef.current = false;
     offerReceivedRef.current = false;
+
+    // Reset native speakerphone if it was enabled
+    try {
+      if (typeof window !== "undefined" && window.AndroidNotificationBridge?.setSpeakerphoneOn) {
+        window.AndroidNotificationBridge.setSpeakerphoneOn(false);
+      }
+    } catch (e) {}
   }, []);
 
   const endCallSession = useCallback(
@@ -166,6 +233,7 @@ const CallDialog = ({ open, handleClose }) => {
             streamID: remoteUserID,
             to: remoteUserID,
             from: myUserID,
+            cancelledByCaller: !incoming && !isConnectedRef.current,
           });
           socket?.emit("webrtc_call_ended", {
             roomID,
@@ -173,10 +241,26 @@ const CallDialog = ({ open, handleClose }) => {
             to: remoteUserID,
             from: myUserID,
             callType: "audio",
+            cancelledByCaller: !incoming && !isConnectedRef.current,
           });
         } catch (e) {
           console.warn("Socket emit error on end audio call:", e);
         }
+      }
+
+      if (roomID && typeof window !== "undefined") {
+        setTimeout(() => {
+          dispatch(FetchCallLogs());
+          window.dispatchEvent(
+            new CustomEvent("call_history_updated", {
+              detail: {
+                call_id: roomID,
+                callType: "audio",
+                remoteUserID,
+              },
+            })
+          );
+        }, 450);
       }
 
       cleanupMediaAndPeer();
@@ -191,6 +275,7 @@ const CallDialog = ({ open, handleClose }) => {
       call_details,
       remoteUserID,
       myUserID,
+      incoming,
       cleanupMediaAndPeer,
       dispatch,
       handleClose,
@@ -219,25 +304,80 @@ const CallDialog = ({ open, handleClose }) => {
   };
 
   const handleToggleSpeaker = () => {
-    const nextSpeakerMuted = !isSpeakerMuted;
-    setIsSpeakerMuted(nextSpeakerMuted);
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.muted = nextSpeakerMuted;
+    const nextSpeakerOn = !isSpeakerOn;
+    setIsSpeakerOn(nextSpeakerOn);
+    try {
+      if (typeof window !== "undefined" && window.AndroidNotificationBridge?.setSpeakerphoneOn) {
+        window.AndroidNotificationBridge.setSpeakerphoneOn(nextSpeakerOn);
+      }
+    } catch (e) {
+      console.warn("Failed to toggle speakerphone routing", e);
     }
   };
 
   useEffect(() => {
-    if (!open || !roomID || !myUserID) return;
+    if (!open) return undefined;
+    if (!roomID || !myUserID) {
+      dispatch(ResetAudioCallQueue());
+      if (typeof handleClose === "function") handleClose();
+      return undefined;
+    }
 
     isCleaningUpRef.current = false;
+    isConnectedRef.current = false;
     processedSignalsRef.current.clear();
 
-    // Join call signaling room
-    socket?.emit("webrtc_join_room", { roomID, userID: myUserID });
+    // Join call signaling room (and re-sync if socket reconnects mid-call)
+    const joinCallRoom = () => {
+      if (!socket?.connected) return;
+      socket.emit("webrtc_join_room", { roomID, userID: myUserID });
+      if (incoming) {
+        socket.emit("audio_call_accepted", {
+          roomID,
+          call_id: roomID,
+          streamID: remoteUserID,
+          to: remoteUserID,
+          userID: myUserID,
+        });
+      }
+    };
+    if (socket?.connected) {
+      joinCallRoom();
+    } else if (socket) {
+      socket.connect();
+    }
 
-    // Create WebRTC PeerConnection
-    const pc = new RTCPeerConnection(ICE_SERVERS);
+    // Create WebRTC PeerConnection safely
+    let pc;
+    try {
+      const RTCPeer =
+        window.RTCPeerConnection ||
+        window.webkitRTCPeerConnection ||
+        window.mozRTCPeerConnection;
+      if (!RTCPeer) {
+        throw new Error("WebRTC is not supported in this environment");
+      }
+      pc = new RTCPeer(getEffectiveIceServers());
+    } catch (rtcErr) {
+      console.error("Audio RTCPeerConnection init failed:", rtcErr);
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: "Unable to start voice call connection on this device.",
+        })
+      );
+      endCallSession(true);
+      return undefined;
+    }
     pcRef.current = pc;
+    if (typeof window !== "undefined") {
+      window.__activePeerConnection = pc;
+    }
+
+    const onEndActiveCall = () => endCallSession(true);
+    window.addEventListener("end_active_call", onEndActiveCall);
+    let iceDisconnectTimer = null;
+    let resumeAudioHandler = null;
 
     const flushIceQueue = async () => {
       if (!pcRef.current || !pcRef.current.remoteDescription) return;
@@ -267,7 +407,9 @@ const CallDialog = ({ open, handleClose }) => {
             }
             document.removeEventListener("click", resumeAudio);
             document.removeEventListener("touchstart", resumeAudio);
+            resumeAudioHandler = null;
           };
+          resumeAudioHandler = resumeAudio;
           document.addEventListener("click", resumeAudio, { once: true });
           document.addEventListener("touchstart", resumeAudio, { once: true });
         });
@@ -275,6 +417,7 @@ const CallDialog = ({ open, handleClose }) => {
     };
 
     const markCallConnected = () => {
+      isConnectedRef.current = true;
       if (callTimerRef.current) {
         clearTimeout(callTimerRef.current);
         callTimerRef.current = null;
@@ -315,9 +458,23 @@ const CallDialog = ({ open, handleClose }) => {
       const state = pc.iceConnectionState;
       console.log("Audio ICE state:", state);
       if (state === "connected" || state === "completed") {
+        if (iceDisconnectTimer) {
+          clearTimeout(iceDisconnectTimer);
+          iceDisconnectTimer = null;
+        }
         markCallConnected();
+      } else if (state === "disconnected" && !incoming) {
+        if (iceDisconnectTimer) clearTimeout(iceDisconnectTimer);
+        iceDisconnectTimer = setTimeout(() => {
+          if (pcRef.current && pcRef.current.iceConnectionState === "disconnected") {
+            createAndSendOffer(true);
+          }
+        }, 4000);
       } else if (state === "failed" && !incoming) {
-        // Attempt ICE restart from caller side
+        if (iceDisconnectTimer) {
+          clearTimeout(iceDisconnectTimer);
+          iceDisconnectTimer = null;
+        }
         createAndSendOffer(true);
       }
     };
@@ -508,6 +665,7 @@ const CallDialog = ({ open, handleClose }) => {
       endCallSession(false);
     };
 
+    socket?.on("connect", joinCallRoom);
     socket?.on("webrtc_signal", handleWebRTCSignal);
     socket?.on("audio_call_accepted", onAudioCallAccepted);
     socket?.on("audio_call_denied", onRemoteCallEnded);
@@ -515,7 +673,7 @@ const CallDialog = ({ open, handleClose }) => {
     socket?.on("webrtc_call_ended", onRemoteCallEnded);
 
     if (!incoming) {
-      // Caller: notify recipient and start 30-second ring timeout
+      // Caller: notify recipient and start 35-second ring timeout
       socket?.emit("start_audio_call", {
         to: remoteUserID,
         from: myUserID,
@@ -532,7 +690,7 @@ const CallDialog = ({ open, handleClose }) => {
           call_id: roomID,
         });
         endCallSession(false);
-      }, 30 * 1000);
+      }, 35 * 1000);
     } else {
       // Callee: once local audio is ready, notify caller to send WebRTC offer
       setCallStatus("Connecting...");
@@ -551,6 +709,13 @@ const CallDialog = ({ open, handleClose }) => {
     }
 
     return () => {
+      if (iceDisconnectTimer) clearTimeout(iceDisconnectTimer);
+      if (resumeAudioHandler) {
+        document.removeEventListener("click", resumeAudioHandler);
+        document.removeEventListener("touchstart", resumeAudioHandler);
+      }
+      window.removeEventListener("end_active_call", onEndActiveCall);
+      socket?.off("connect", joinCallRoom);
       socket?.off("webrtc_signal", handleWebRTCSignal);
       socket?.off("audio_call_accepted", onAudioCallAccepted);
       socket?.off("audio_call_denied", onRemoteCallEnded);
@@ -561,6 +726,32 @@ const CallDialog = ({ open, handleClose }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, roomID, myUserID]);
 
+  
+  // Proactive JWT token renewal during active audio calls (prevents token expiry breaking calls)
+  useEffect(() => {
+    if (!open) return undefined;
+    const callTokenCheckInterval = setInterval(async () => {
+      try {
+        const currentToken = getSavedToken();
+        if (currentToken && isTokenExpiredOrNear(currentToken, 300)) {
+          const freshToken = await refreshTokenNow();
+          if (freshToken) {
+            setSession(freshToken);
+            if (typeof window !== "undefined" && window.AndroidNotificationBridge?.setLoggedInUser) {
+              window.AndroidNotificationBridge.setLoggedInUser(user_id, freshToken, BASE_URL);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("Audio call token refresh check warning:", err);
+      }
+    }, 120000);
+
+    return () => {
+      clearInterval(callTokenCheckInterval);
+    };
+  }, [open, user_id]);
+
   return (
     <Dialog
       open={open}
@@ -568,131 +759,270 @@ const CallDialog = ({ open, handleClose }) => {
       keepMounted
       onClose={handleDisconnect}
       aria-describedby="alert-dialog-slide-description"
-      sx={{ "& .MuiDialog-paper": { m: { xs: 1.5, sm: 2 }, minWidth: 320 } }}
+      sx={{
+        "& .MuiDialog-paper": isPipMode
+          ? {
+              m: "0 !important",
+              p: "0 !important",
+              width: "100vw !important",
+              height: "100vh !important",
+              maxWidth: "100vw !important",
+              maxHeight: "100vh !important",
+              borderRadius: "0 !important",
+              backgroundColor: "#161C24 !important",
+              overflow: "hidden !important",
+              position: "fixed",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+            }
+          : {
+              m: { xs: 1.5, sm: 2 },
+              minWidth: 320,
+            },
+      }}
     >
-      <DialogContent>
-        <Stack
-          direction="column"
-          spacing={3}
-          alignItems="center"
-          justifyContent="center"
-          p={{ xs: 1, sm: 2 }}
-        >
-          <Stack alignItems="center" spacing={0.5}>
-            <Typography variant="overline" color="text.secondary">
-              {callStatus}
-            </Typography>
-            {callDuration > 0 && (
-              <Typography variant="subtitle2" color="primary.main">
-                {formatCallDuration(callDuration)}
-              </Typography>
-            )}
-          </Stack>
+      <DialogContent
+        sx={
+          isPipMode
+            ? {
+                p: "12px !important",
+                m: "0 !important",
+                width: "100% !important",
+                height: "100% !important",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "#161C24 !important",
+              }
+            : {}
+        }
+      >
+        {/* Invisible audio element - permanently mounted to ensure uninterrupted WebRTC audio streaming */}
+        <audio ref={remoteAudioRef} id="remote-audio" autoPlay playsInline />
 
+        {/* PiP Mode View (WhatsApp-style floating audio call card) */}
+        {isPipMode ? (
           <Stack
-            direction="row"
-            spacing={{ xs: 3, sm: 6 }}
-            justifyContent="center"
+            spacing={1.5}
             alignItems="center"
+            justifyContent="center"
+            sx={{ width: "100%", height: "100%" }}
           >
-            {/* The Other Participant */}
-            <Stack alignItems="center" spacing={1}>
-              <Avatar
-                sx={{
-                  height: { xs: 72, sm: 100 },
-                  width: { xs: 72, sm: 100 },
-                }}
-                src={getAvatarUrl(otherUserAvatar, otherUserName)}
-                imgProps={{
-                  onError: (e) => {
-                    e.currentTarget.src = DEFAULT_USER_AVATAR;
-                  },
-                }}
-              >
-                {(otherUserName || "U")[0]}
-              </Avatar>
-              <Typography variant="subtitle2">{otherUserName}</Typography>
-              {remoteMuted && (
-                <Chip
-                  size="small"
-                  color="error"
-                  variant="outlined"
-                  label="Muted"
-                  sx={{ height: 20, fontSize: 10 }}
-                />
-              )}
-            </Stack>
+            <Avatar
+              sx={{
+                width: 64,
+                height: 64,
+                border: "2px solid #00A884",
+                boxShadow: "0 0 16px rgba(0,168,132,0.3)",
+              }}
+              src={getAvatarUrl(otherUserAvatar, otherUserName)}
+              imgProps={{
+                onError: (e) => {
+                  e.currentTarget.src = DEFAULT_USER_AVATAR;
+                },
+              }}
+            >
+              {(otherUserName || "U")[0]}
+            </Avatar>
 
-            {/* You */}
-            <Stack alignItems="center" spacing={1}>
-              <Avatar
-                sx={{
-                  height: { xs: 72, sm: 100 },
-                  width: { xs: 72, sm: 100 },
-                }}
-                src={getAvatarUrl(user?.avatar, user?.firstName)}
-                imgProps={{
-                  onError: (e) => {
-                    e.currentTarget.src = DEFAULT_USER_AVATAR;
-                  },
-                }}
+            <Stack alignItems="center" spacing={0.2}>
+              <Typography
+                variant="subtitle2"
+                sx={{ color: "#fff", fontWeight: 600, textAlign: "center" }}
+                noWrap
               >
-                {(user?.firstName || "Y")[0]}
-              </Avatar>
-              <Typography variant="subtitle2">
-                {user?.firstName || "You"}
+                {otherUserName}
               </Typography>
-              {isMuted && (
-                <Chip
-                  size="small"
-                  color="error"
-                  variant="outlined"
-                  label="Muted"
-                  sx={{ height: 20, fontSize: 10 }}
-                />
-              )}
+              <Typography
+                variant="caption"
+                sx={{
+                  color: callDuration > 0 ? "#00A884" : "grey.400",
+                  fontWeight: 600,
+                }}
+              >
+                {callDuration > 0
+                  ? formatCallDuration(callDuration)
+                  : callStatus}
+              </Typography>
+            </Stack>
+
+            <Stack direction="row" spacing={1.5} alignItems="center" pt={0.5}>
+              <IconButton
+                onClick={handleToggleMute}
+                size="small"
+                sx={{
+                  backgroundColor: isMuted ? "rgba(255, 72, 66, 0.2)" : "rgba(255,255,255,0.1)",
+                  color: isMuted ? "#ff4842" : "#fff",
+                }}
+                title={isMuted ? "Unmute Mic" : "Mute Mic"}
+              >
+                {isMuted ? (
+                  <MicrophoneSlash size={18} />
+                ) : (
+                  <Microphone size={18} />
+                )}
+              </IconButton>
+
+              <IconButton
+                onClick={handleDisconnect}
+                size="small"
+                sx={{
+                  backgroundColor: "#ff4842",
+                  color: "#fff",
+                  "&:hover": { backgroundColor: "#b71d18" },
+                }}
+                title="End Call"
+              >
+                <PhoneDisconnect size={18} />
+              </IconButton>
             </Stack>
           </Stack>
-
-          {/* Audio element for remote stream */}
-          <audio ref={remoteAudioRef} id="remote-audio" autoPlay playsInline />
-
-          {/* Call Controls */}
-          <Stack direction="row" spacing={2} alignItems="center">
-            <IconButton
-              onClick={handleToggleMute}
-              color={isMuted ? "error" : "primary"}
-              sx={{ border: "1px solid", borderColor: "divider" }}
-              title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
+        ) : (
+          /* Standard Normal View */
+          <Stack
+            direction="column"
+            spacing={3}
+            alignItems="center"
+            justifyContent="center"
+            p={{ xs: 1, sm: 2 }}
+          >
+            <Stack
+              direction="row"
+              justifyContent="space-between"
+              alignItems="center"
+              sx={{ width: "100%" }}
             >
-              {isMuted ? <MicrophoneSlash size={22} /> : <Microphone size={22} />}
-            </IconButton>
+              <Stack spacing={0.5}>
+                <Typography variant="overline" color="text.secondary">
+                  {callStatus}
+                </Typography>
+                {callDuration > 0 && (
+                  <Typography variant="subtitle2" color="primary.main">
+                    {formatCallDuration(callDuration)}
+                  </Typography>
+                )}
+              </Stack>
+              <IconButton
+                onClick={handleEnterPip}
+                size="small"
+                title="Minimize Call (Multitask with other apps)"
+                sx={{
+                  border: "1px solid",
+                  borderColor: "divider",
+                  color: "primary.main",
+                }}
+              >
+                <PictureInPicture size={20} />
+              </IconButton>
+            </Stack>
 
-            <IconButton
-              onClick={handleToggleSpeaker}
-              color={isSpeakerMuted ? "error" : "primary"}
-              sx={{ border: "1px solid", borderColor: "divider" }}
-              title={isSpeakerMuted ? "Unmute Speaker" : "Mute Speaker"}
+            <Stack
+              direction="row"
+              spacing={{ xs: 3, sm: 6 }}
+              justifyContent="center"
+              alignItems="center"
             >
-              {isSpeakerMuted ? (
-                <SpeakerSlash size={22} />
-              ) : (
-                <SpeakerHigh size={22} />
-              )}
-            </IconButton>
+              {/* The Other Participant */}
+              <Stack alignItems="center" spacing={1}>
+                <Avatar
+                  sx={{
+                    height: { xs: 72, sm: 100 },
+                    width: { xs: 72, sm: 100 },
+                  }}
+                  src={getAvatarUrl(otherUserAvatar, otherUserName)}
+                  imgProps={{
+                    onError: (e) => {
+                      e.currentTarget.src = DEFAULT_USER_AVATAR;
+                    },
+                  }}
+                >
+                  {(otherUserName || "U")[0]}
+                </Avatar>
+                <Typography variant="subtitle2">{otherUserName}</Typography>
+                {remoteMuted && (
+                  <Chip
+                    size="small"
+                    color="error"
+                    variant="outlined"
+                    label="Muted"
+                    sx={{ height: 20, fontSize: 10 }}
+                  />
+                )}
+              </Stack>
+
+              {/* You */}
+              <Stack alignItems="center" spacing={1}>
+                <Avatar
+                  sx={{
+                    height: { xs: 72, sm: 100 },
+                    width: { xs: 72, sm: 100 },
+                  }}
+                  src={getAvatarUrl(user?.avatar, user?.firstName)}
+                  imgProps={{
+                    onError: (e) => {
+                      e.currentTarget.src = DEFAULT_USER_AVATAR;
+                    },
+                  }}
+                >
+                  {(user?.firstName || "Y")[0]}
+                </Avatar>
+                <Typography variant="subtitle2">
+                  {user?.firstName || "You"}
+                </Typography>
+                {isMuted && (
+                  <Chip
+                    size="small"
+                    color="error"
+                    variant="outlined"
+                    label="Muted"
+                    sx={{ height: 20, fontSize: 10 }}
+                  />
+                )}
+              </Stack>
+            </Stack>
+
+            {/* Call Controls */}
+            <Stack direction="row" spacing={2} alignItems="center">
+              <IconButton
+                onClick={handleToggleMute}
+                color={isMuted ? "error" : "primary"}
+                sx={{ border: "1px solid", borderColor: "divider" }}
+                title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
+              >
+                {isMuted ? <MicrophoneSlash size={22} /> : <Microphone size={22} />}
+              </IconButton>
+
+              <IconButton
+                onClick={handleToggleSpeaker}
+                color={isSpeakerOn ? "primary" : "inherit"}
+                sx={{ border: "1px solid", borderColor: "divider" }}
+                title={isSpeakerOn ? "Switch to Earpiece" : "Switch to Speaker"}
+              >
+                {isSpeakerOn ? (
+                  <SpeakerHigh size={22} />
+                ) : (
+                  <SpeakerSlash size={22} />
+                )}
+              </IconButton>
+            </Stack>
           </Stack>
-        </Stack>
+        )}
       </DialogContent>
-      <DialogActions sx={{ justifyContent: "center", pb: 2 }}>
-        <Button
-          onClick={handleDisconnect}
-          variant="contained"
-          color="error"
-          startIcon={<PhoneDisconnect size={20} />}
-        >
-          End Call
-        </Button>
-      </DialogActions>
+      {!isPipMode && (
+        <DialogActions sx={{ justifyContent: "center", pb: 2 }}>
+          <Button
+            onClick={handleDisconnect}
+            variant="contained"
+            color="error"
+            startIcon={<PhoneDisconnect size={20} />}
+          >
+            End Call
+          </Button>
+        </DialogActions>
+      )}
     </Dialog>
   );
 };

@@ -156,7 +156,7 @@ export const ChatRetentionDialog = ({
               >
                 <Box sx={{ pr: 1 }}>
                   <Typography variant="subtitle2" fontWeight={700}>
-                    {mode.badge} — {mode.title}
+                    {mode.badge}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
                     {mode.subtitle}

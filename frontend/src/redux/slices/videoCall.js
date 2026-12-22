@@ -1,6 +1,11 @@
 import { createSlice } from "@reduxjs/toolkit";
 import { socket } from "../../socket";
-import axios from "../../utils/axios";
+import axios, { refreshTokenNow } from "../../utils/axios";
+import { isTokenExpiredOrNear, getSavedToken } from "../../utils/jwt";
+import {
+  extractApiErrorMessage,
+  initiateCallRequest,
+} from "../../utils/webrtcConfig";
 import { showSnackbar } from "./app";
 
 const initialState = {
@@ -15,7 +20,8 @@ const slice = createSlice({
   initialState,
   reducers: {
     pushToVideoCallQueue(state, action) {
-      const incomingCall = action.payload.call;
+      const incomingCall = action.payload?.call;
+      if (!incomingCall) return;
       const isDialogActive =
         Boolean(state.open_video_dialog) ||
         Boolean(state.open_video_notification_dialog);
@@ -40,7 +46,15 @@ const slice = createSlice({
           incomingRoom &&
           currentRoom.toString() === incomingRoom.toString()
         ) {
-          // Ignore duplicate notification for the same active call
+          // Merge any richer caller profile fields (e.g. avatar/name) without disturbing active state
+          state.call_queue[0] = {
+            ...incomingCall,
+            ...state.call_queue[0],
+            from_user: state.call_queue[0]?.from_user?.avatar
+              ? state.call_queue[0].from_user
+              : incomingCall.from_user || state.call_queue[0]?.from_user,
+            to_user: state.call_queue[0]?.to_user || incomingCall.to_user,
+          };
           return;
         }
         // if queue is not empty then emit user_is_busy => in turn server will send this event to sender of call
@@ -72,12 +86,7 @@ export const StartVideoCall = (id) => {
   return async (dispatch, getState) => {
     dispatch(slice.actions.resetVideoCallQueue());
 
-    const token =
-      getState().auth?.token ||
-      (typeof window !== "undefined"
-        ? window.localStorage.getItem("token") ||
-          window.localStorage.getItem("accessToken")
-        : null);
+    const token = getSavedToken() || getState().auth?.token;
 
     if (!token) {
       dispatch(
@@ -89,41 +98,36 @@ export const StartVideoCall = (id) => {
       return;
     }
 
-    axios
-      .post(
-        "/user/start-video-call",
-        { id },
-        {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      )
-      .then((response) => {
-        console.log("start-video-call response:", response);
-        dispatch(
-          slice.actions.pushToVideoCallQueue({
-            call: response.data.data,
-            incoming: false,
-          })
-        );
-      })
-      .catch((err) => {
-        console.error("StartVideoCall error:", err);
-        const errMsg =
-          err?.message ||
-          err?.response?.data?.message ||
-          (typeof err === "string"
-            ? err
-            : "Failed to initiate video call. Please try again.");
-        dispatch(
-          showSnackbar({
-            severity: "error",
-            message: errMsg,
-          })
-        );
+    try {
+      const callData = await initiateCallRequest({
+        endpoint: "/user/start-video-call",
+        id,
+        token,
+        axiosInstance: axios,
+        refreshTokenNow,
+        isTokenExpiredOrNear,
+        fallbackErrorMessage: "Failed to initiate video call. Please try again.",
       });
+
+      dispatch(
+        slice.actions.pushToVideoCallQueue({
+          call: callData,
+          incoming: false,
+        })
+      );
+    } catch (err) {
+      console.error("StartVideoCall error:", err);
+      const errMsg = extractApiErrorMessage(
+        err,
+        "Failed to initiate video call. Please try again."
+      );
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: errMsg,
+        })
+      );
+    }
   };
 };
 

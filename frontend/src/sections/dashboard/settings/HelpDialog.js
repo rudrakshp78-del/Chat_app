@@ -43,7 +43,7 @@ const FAQS = [
   },
   {
     q: "Are my messages and calls secure?",
-    a: "Yes! All direct communications are protected by end-to-end encryption. Only you and the person you're communicating with can read or listen to them.",
+    a: "Yes! Traffic is encrypted in transit over HTTPS/WSS, and optional client-side ECDH P-256 key verification is available inside chats.",
   },
   {
     q: "How do I customize my Chat Wallpaper?",
@@ -271,13 +271,13 @@ const HelpDialog = ({ open, handleClose }) => {
               }}
             >
               <Typography variant="h6" fontWeight={700}>
-                Tawk Web
+                Track-Chat
               </Typography>
               <Typography variant="body2" color="text.secondary">
-                Version 2.5.0 (Latest Release)
+                Version 1.0.13
               </Typography>
               <Chip
-                label="End-to-End Encrypted"
+                label="TLS Encrypted (HTTPS / WSS)"
                 color="success"
                 size="small"
                 icon={<ShieldCheck size={16} />}

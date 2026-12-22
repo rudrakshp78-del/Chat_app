@@ -9,16 +9,21 @@ const app = express();
 
 app.disable("x-powered-by");
 
+// Trust single proxy hop (Render/Railway/Nginx) when running in production
+if (process.env.NODE_ENV === "production" || process.env.TRUST_PROXY === "1") {
+  app.set("trust proxy", 1);
+}
+
 // 1. Security HTTP Headers
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
-    contentSecurityPolicy: false,
+    contentSecurityPolicy: false, // API-only JSON server
   })
 );
 
-// 2. CORS configuration
-const allowedOrigins = [
+// 2. Strict CORS configuration (no *.netlify.app wildcard!)
+const baseAllowedOrigins = [
   "http://localhost:3000",
   "http://localhost:3001",
   "http://localhost:5000",
@@ -26,51 +31,64 @@ const allowedOrigins = [
   "capacitor://localhost",
   "https://localhost",
   "http://localhost",
+  "https://trackon.netlify.app",
 ];
+if (process.env.FRONTEND_URL) {
+  baseAllowedOrigins.push(process.env.FRONTEND_URL.trim().replace(/\/+$/, ""));
+}
+if (process.env.ALLOWED_ORIGINS) {
+  process.env.ALLOWED_ORIGINS.split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean)
+    .forEach((o) => baseAllowedOrigins.push(o));
+}
+const allowedOriginsSet = new Set(baseAllowedOrigins);
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow mobile apps, native wrappers, curl, server-to-server (where origin is not sent)
-      if (!origin || origin === "null") {
+      // Allow native mobile apps & server-to-server requests with no Origin header
+      if (!origin) return callback(null, true);
+      const clean = String(origin).replace(/\/+$/, "");
+      if (allowedOriginsSet.has(clean)) {
         return callback(null, true);
       }
-      if (allowedOrigins.includes(origin) || origin.endsWith(".netlify.app")) {
-        return callback(null, true);
-      }
-      if (process.env.FRONTEND_URL && origin === process.env.FRONTEND_URL) {
-        return callback(null, true);
-      }
-      // In development, allow all
       if (process.env.NODE_ENV === "development") {
         return callback(null, true);
       }
-      callback(null, true);
+      return callback(new Error("Not allowed by CORS policy"));
     },
     methods: ["GET", "POST", "PATCH", "DELETE", "PUT"],
     credentials: true,
+    exposedHeaders: ["x-new-token"],
   })
 );
 
-// 3. Body parsers with size limit
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+// 3. Body parsers with tighter limits on /auth (100kb) and safe media cap (12mb) elsewhere
+app.use("/auth", express.json({ limit: "100kb" }));
+app.use("/auth", express.urlencoded({ extended: true, limit: "100kb" }));
+app.use(express.json({ limit: "12mb" }));
+app.use(express.urlencoded({ extended: true, limit: "12mb" }));
 
-// 4. Data sanitization against NoSQL query injection (Express 5 compatible)
-app.use((req, res, next) => {
-  const sanitize = (obj) => {
-    if (!obj || typeof obj !== "object") return;
-    for (const key of Object.keys(obj)) {
-      if (key.startsWith("$") || key.includes(".")) {
-        delete obj[key];
-      } else if (typeof obj[key] === "object" && obj[key] !== null) {
-        sanitize(obj[key]);
-      }
+// 4. Data sanitization against NoSQL injection & prototype pollution (Express 5 compatible)
+const MAX_SANITIZE_DEPTH = 12;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function sanitizeObject(obj, depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > MAX_SANITIZE_DEPTH) return;
+  for (const key of Object.keys(obj)) {
+    if (key.startsWith("$") || key.includes(".") || FORBIDDEN_KEYS.has(key)) {
+      delete obj[key];
+    } else if (typeof obj[key] === "object" && obj[key] !== null) {
+      sanitizeObject(obj[key], depth + 1);
     }
-  };
+  }
+}
 
-  if (req.body) sanitize(req.body);
-  if (req.params) sanitize(req.params);
+app.use((req, res, next) => {
+  if (req.body) sanitizeObject(req.body);
+  if (req.params) sanitizeObject(req.params);
+  if (req.query) sanitizeObject(req.query);
   next();
 });
 
@@ -79,9 +97,9 @@ if (process.env.NODE_ENV === "development") {
   app.use(morgan("dev"));
 }
 
-// 6. Rate limiting to prevent Brute-Force and DoS attacks
+// 6. Rate limiting (stricter on credential/OTP endpoints, separate from polling)
 const apiLimiter = rateLimit({
-  max: 3000,
+  max: 1500,
   windowMs: 60 * 60 * 1000,
   message: {
     status: "error",
@@ -91,8 +109,8 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const authLimiter = rateLimit({
-  max: 60,
+const authStrictLimiter = rateLimit({
+  max: 30,
   windowMs: 15 * 60 * 1000,
   message: {
     status: "error",
@@ -102,35 +120,74 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-app.use("/auth", authLimiter);
+const authPollingLimiter = rateLimit({
+  max: 120,
+  windowMs: 15 * 60 * 1000,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+app.use("/auth/device-pair/status", authPollingLimiter);
+app.use("/auth", authStrictLimiter);
 app.use("/", apiLimiter);
 
-// 7. Mount application routes
+// 7. Health endpoint & application routes
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "ok",
+    features: true,
+    uptimeSec: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.use(routes);
 
-// 8. 404 handler for undefined routes (Express 5 compatible)
-app.use((req, res, next) => {
+// 8. 404 handler (Express 5 compatible)
+app.use((req, res) => {
   res.status(404).json({
     status: "error",
     message: `Cannot find ${req.originalUrl} on this server`,
   });
 });
 
-// 9. Global Error Handler - returns clean JSON without exposing stack traces in production
+// 9. Global Error Handler (maps Mongoose errors cleanly, never leaks internals in production)
 app.use((err, req, res, next) => {
-  if (process.env.NODE_ENV === "development") {
+  const isDev = process.env.NODE_ENV === "development";
+  if (isDev) {
     console.error("Global Error Handler:", err);
   } else {
     console.error("Global Error:", err?.message || err);
   }
 
-  const statusCode = err.statusCode || 500;
-  const message = err.message || "Internal server error";
+  let statusCode = err.statusCode || 500;
+  let message = err.message || "Internal server error";
+
+  if (err.name === "JsonWebTokenError") {
+    statusCode = 401;
+    message = "Invalid token. Please log in again.";
+  } else if (err.name === "TokenExpiredError") {
+    statusCode = 401;
+    message = "jwt expired";
+  } else if (err.name === "CastError") {
+    statusCode = 400;
+    message = "Invalid identifier format.";
+  } else if (err.name === "ValidationError") {
+    statusCode = 400;
+    message = Object.values(err.errors || {})
+      .map((e) => e.message)
+      .join(", ") || "Validation failed.";
+  } else if (err.code === 11000) {
+    statusCode = 409;
+    message = "Duplicate record already exists.";
+  } else if (statusCode === 500 && !isDev) {
+    message = "Internal server error";
+  }
 
   res.status(statusCode).json({
-    status: err.status || "error",
+    status: err.status || (statusCode < 500 ? "fail" : "error"),
     message,
-    ...(process.env.NODE_ENV === "development" ? { stack: err.stack } : {}),
+    ...(isDev ? { stack: err.stack } : {}),
   });
 });
 

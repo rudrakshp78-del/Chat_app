@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Dialog,
   DialogTitle,
@@ -30,6 +30,10 @@ import {
 } from "phosphor-react";
 import { useDispatch } from "react-redux";
 import { showSnackbar } from "../../../redux/slices/app";
+import { updateToken } from "../../../redux/slices/auth";
+import { featuresApi } from "../../../utils/featuresApi";
+import { ensureLocalKeyPair } from "../../../utils/e2eeCrypto";
+import { updateSocketToken } from "../../../socket";
 
 const DEFAULT_SECURITY = {
   securityNotifications: true,
@@ -71,7 +75,29 @@ const SecurityDialog = ({ open, handleClose }) => {
   });
 
   const [pinInput, setPinInput] = useState("");
+  const [currentPinInput, setCurrentPinInput] = useState("");
   const [showPinSetup, setShowPinSetup] = useState(false);
+
+  // Sync authoritative security status from server when dialog opens
+  useEffect(() => {
+    if (!open) return;
+    featuresApi
+      .getSecurity()
+      .then((res) => {
+        const srv = res?.data?.data;
+        if (srv && typeof srv === "object") {
+          persistSecurity({
+            ...security,
+            twoStepEnabled: Boolean(srv.twoStepEnabled),
+            appLockTimeout: srv.appLockTimeout || security.appLockTimeout,
+            securityNotifications: srv.securityNotifications !== false,
+            twoStepPin: "",
+          });
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   const persistSecurity = (updated) => {
     setSecurity(updated);
@@ -94,7 +120,7 @@ const SecurityDialog = ({ open, handleClose }) => {
     );
   };
 
-  const handleSavePin = () => {
+  const handleSavePin = async () => {
     if (pinInput.length !== 6 || !/^\d+$/.test(pinInput)) {
       dispatch(
         showSnackbar({
@@ -105,45 +131,94 @@ const SecurityDialog = ({ open, handleClose }) => {
       return;
     }
 
-    const updated = {
-      ...security,
-      twoStepEnabled: true,
-      twoStepPin: pinInput,
-    };
-    persistSecurity(updated);
-    setShowPinSetup(false);
-    setPinInput("");
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: "Two-step verification PIN saved!",
-      })
-    );
+    try {
+      await featuresApi.setTwoStepPin(pinInput, security.twoStepEnabled ? currentPinInput : undefined);
+      const updated = {
+        ...security,
+        twoStepEnabled: true,
+        twoStepPin: "", // Stored hashed on server, never plaintext locally!
+      };
+      persistSecurity(updated);
+      setShowPinSetup(false);
+      setPinInput("");
+      setCurrentPinInput("");
+      dispatch(
+        showSnackbar({
+          severity: "success",
+          message: "Two-step verification PIN hashed & enabled on server!",
+        })
+      );
+    } catch (err) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: err?.message || "Failed to save PIN on server",
+        })
+      );
+    }
   };
 
-  const handleDisablePin = () => {
-    const updated = {
-      ...security,
-      twoStepEnabled: false,
-      twoStepPin: "",
-    };
-    persistSecurity(updated);
-    setShowPinSetup(false);
-    dispatch(
-      showSnackbar({
-        severity: "info",
-        message: "Two-step verification disabled",
-      })
+  const handleDisablePin = async () => {
+    const verification = window.prompt(
+      "Enter your current 6-digit PIN (or your account password) to disable Two-Step Verification:"
     );
+    if (!verification) return;
+    const isPin = /^\d{6}$/.test(verification.trim());
+    try {
+      await featuresApi.disableTwoStepPin(
+        isPin ? { currentPin: verification.trim() } : { password: verification }
+      );
+      const updated = {
+        ...security,
+        twoStepEnabled: false,
+        twoStepPin: "",
+      };
+      persistSecurity(updated);
+      setShowPinSetup(false);
+      dispatch(
+        showSnackbar({
+          severity: "info",
+          message: "Two-step verification disabled",
+        })
+      );
+    } catch (err) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: err?.message || "Incorrect PIN or password. Two-step verification remains enabled.",
+        })
+      );
+    }
   };
 
-  const handleLogoutOtherSessions = () => {
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: "Logged out from all other active sessions",
-      })
-    );
+  const handleLogoutOtherSessions = async () => {
+    try {
+      const uid = window.localStorage.getItem("user_id");
+      const res = await featuresApi.revokeOtherSessions(detectCurrentDeviceLabel());
+      if (res.data?.token) {
+        dispatch(updateToken({ token: res.data.token }));
+        updateSocketToken(res.data.token);
+      }
+      if (uid) {
+        const pair = await ensureLocalKeyPair(uid);
+        if (pair?.publicKeyJwk) {
+          await featuresApi.publishPublicKey(pair.publicKeyJwk).catch(() => {});
+        }
+      }
+      dispatch(
+        showSnackbar({
+          severity: "success",
+          message: "Signed out all other devices & rotated session token!",
+        })
+      );
+    } catch (err) {
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: err?.message || "Could not revoke other sessions",
+        })
+      );
+    }
   };
 
   const deviceLabel = React.useMemo(() => detectCurrentDeviceLabel(), []);
@@ -175,7 +250,7 @@ const SecurityDialog = ({ open, handleClose }) => {
               Security & Encryption
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              End-to-end encryption and account protection
+              Transport security, two-step PIN, and session controls
             </Typography>
           </Stack>
         </Stack>
@@ -219,16 +294,17 @@ const SecurityDialog = ({ open, handleClose }) => {
                   fontWeight={700}
                   color="#00A884"
                 >
-                  End-to-End Encrypted
+                  Transport Encrypted (HTTPS / WSS)
                 </Typography>
                 <Typography
                   variant="body2"
                   color="text.secondary"
                   sx={{ fontSize: "0.85rem" }}
                 >
-                  Your messages, voice notes, photos, and calls are secured with
-                  peer-to-peer 256-bit encryption. Neither Trackon nor third
-                  parties can read or listen to them.
+                  Traffic between your device and Track-Chat servers is
+                  encrypted in transit via TLS (HTTPS/WSS). Optional client-side
+                  ECDH P-256 key verification is available inside chats; server
+                  history sync and search are not fully zero-knowledge E2EE.
                 </Typography>
                 <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ pt: 0.5 }}>
                   <Chip
@@ -349,12 +425,35 @@ const SecurityDialog = ({ open, handleClose }) => {
                   display="block"
                   mb={1}
                 >
-                  Enter a 6-Digit Security PIN:
+                  {security.twoStepEnabled
+                    ? "Enter your current PIN and a new 6-digit PIN:"
+                    : "Enter a 6-Digit Security PIN:"}
                 </Typography>
-                <Stack direction="row" spacing={1.5} alignItems="center">
+                <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap">
+                  {security.twoStepEnabled && (
+                    <TextField
+                      size="small"
+                      type="password"
+                      label="Current PIN"
+                      placeholder="••••••"
+                      value={currentPinInput}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/\D/g, "");
+                        if (digits.length <= 6) {
+                          setCurrentPinInput(digits);
+                        }
+                      }}
+                      inputProps={{
+                        maxLength: 6,
+                        style: { letterSpacing: 4, textAlign: "center" },
+                      }}
+                      sx={{ width: 130 }}
+                    />
+                  )}
                   <TextField
                     size="small"
                     type="password"
+                    label={security.twoStepEnabled ? "New PIN" : "6-digit PIN"}
                     placeholder="••••••"
                     value={pinInput}
                     onChange={(e) => {
@@ -367,17 +466,27 @@ const SecurityDialog = ({ open, handleClose }) => {
                       maxLength: 6,
                       style: { letterSpacing: 4, textAlign: "center" },
                     }}
-                    sx={{ width: 140 }}
+                    sx={{ width: 130 }}
                   />
                   <Button
                     size="small"
                     variant="contained"
                     onClick={handleSavePin}
-                    disabled={pinInput.length !== 6}
+                    disabled={
+                      pinInput.length !== 6 ||
+                      (security.twoStepEnabled && currentPinInput.length !== 6)
+                    }
                   >
                     Save PIN
                   </Button>
-                  <Button size="small" onClick={() => setShowPinSetup(false)}>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setShowPinSetup(false);
+                      setPinInput("");
+                      setCurrentPinInput("");
+                    }}
+                  >
                     Cancel
                   </Button>
                 </Stack>

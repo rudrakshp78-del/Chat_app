@@ -26,6 +26,7 @@ import {
   ArrowSquareOut,
   Bell,
   CaretRight,
+  ClockCounterClockwise,
   Phone,
   Prohibit,
   Star,
@@ -58,6 +59,7 @@ import {
 import {
   isPersonBlocked,
   togglePersonBlocked,
+  setChatClearedTimestamp,
 } from "../utils/chatSettingsHelpers";
 
 const Transition = React.forwardRef(function Transtion(props, ref) {
@@ -113,6 +115,7 @@ const DeleteDialog = ({ open, handleClose }) => {
   const handleDelete = () => {
     const convId = current_conversation?.id || room_id;
     if (convId) {
+      setChatClearedTimestamp(convId, current_user_id);
       socket.emit("delete_chat", {
         conversation_id: convId,
         user_id: current_user_id,
@@ -189,8 +192,10 @@ const Contact = () => {
 
   React.useEffect(() => {
     const handleMuteChange = (e) => {
-      if (e.detail?.conversation_id?.toString() === activeConvId?.toString()) {
-        setIsMuted(e.detail.isMuted);
+      if (e.detail?.bulk) {
+        setIsMuted(isConversationMuted(activeConvId));
+      } else if (e.detail?.conversation_id?.toString() === activeConvId?.toString()) {
+        setIsMuted(Boolean(e.detail.isMuted));
       }
     };
     const handleFriendshipUpdate = () => {
@@ -362,6 +367,29 @@ const Contact = () => {
     dispatch(UpdateSidebarType("STARRED"));
   };
 
+  const handleCallHistory = () => {
+    dispatch(UpdateSidebarType("CALL_HISTORY"));
+  };
+
+  const { call_logs = [] } = useSelector((state) => state.app);
+
+  const callMsgCount = React.useMemo(() => {
+    const inMessages = (current_messages || []).filter(
+      (m) =>
+        m?.type === "Call" ||
+        String(m?.subtype || "").toLowerCase() === "call"
+    ).length;
+    const partnerId = targetUserId?.toString();
+    const inLogs = partnerId
+      ? (call_logs || []).filter((log) => {
+          const fromId = (log?.from?._id || log?.from || "").toString();
+          const toId = (log?.to?._id || log?.to || "").toString();
+          return fromId === partnerId || toId === partnerId;
+        }).length
+      : 0;
+    return Math.max(inMessages, inLogs);
+  }, [current_messages, call_logs, targetUserId]);
+
   return (
     <Box
       sx={{
@@ -405,8 +433,10 @@ const Contact = () => {
             flexGrow: 1,
             minHeight: 0,
             overflowY: "auto",
+            px: { xs: 2, sm: 3 },
+            pt: 3,
+            pb: 1,
           }}
-          p={3}
           spacing={3}
         >
           {/* Profile */}
@@ -681,6 +711,39 @@ const Contact = () => {
 
           <Divider />
 
+          {/* Voice & Video Call History */}
+          <Stack
+            direction="row"
+            alignItems="center"
+            justifyContent="space-between"
+            onClick={handleCallHistory}
+            sx={{ cursor: "pointer" }}
+          >
+            <Stack
+              direction="row"
+              spacing={2}
+              alignItems="center"
+            >
+              <ClockCounterClockwise size={21} />
+
+              <Typography variant="subtitle2">
+                Call History (Voice & Video)
+              </Typography>
+            </Stack>
+
+            <Button
+              onClick={(e) => {
+                e.stopPropagation();
+                handleCallHistory();
+              }}
+              endIcon={<CaretRight />}
+            >
+              {callMsgCount > 0 ? callMsgCount : ""}
+            </Button>
+          </Stack>
+
+          <Divider />
+
           {/* Mute Notifications */}
           <Stack
             direction="row"
@@ -735,6 +798,7 @@ const Contact = () => {
             direction="row"
             alignItems="center"
             spacing={2}
+            sx={{ pt: 1 }}
           >
             <Button
               onClick={() => {
@@ -760,6 +824,22 @@ const Contact = () => {
               Delete
             </Button>
           </Stack>
+
+          {/* Bottom Safe Area Spacer: guarantees Block & Delete never merge with mobile gesture navigation bar */}
+          <Box
+            sx={{
+              width: "100%",
+              height: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 36px)",
+                md: "16px",
+              },
+              minHeight: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 36px)",
+                md: "16px",
+              },
+              flexShrink: 0,
+            }}
+          />
         </Stack>
       </Stack>
       {openBlock && (

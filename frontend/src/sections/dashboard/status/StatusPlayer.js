@@ -29,6 +29,7 @@ import {
 import { useDispatch, useSelector } from "react-redux";
 import { MarkStatusViewed, DeleteStatus } from "../../../redux/slices/status";
 import { showSnackbar } from "../../../redux/slices/app";
+import { featuresApi } from "../../../utils/featuresApi";
 import { socket } from "../../../socket";
 import { fToNow, fDateTimeSuffix } from "../../../utils/formatTime";
 import getAvatarUrl from "../../../utils/getAvatarUrl";
@@ -96,29 +97,40 @@ const StatusPlayer = ({
     }
   }, [currentIndex, onPrevUser]);
 
-  // Timer loop for progress bar
+  // Timer loop for progress bar (never trigger side-effect setState inside setProgress updater!)
+  const handleNextRef = useRef(handleNext);
+  handleNextRef.current = handleNext;
+  const progressRef = useRef(0);
   useEffect(() => {
+    progressRef.current = 0;
     setProgress(0);
 
-    const step = (100 / (DURATION_PER_STATUS / TICK_INTERVAL));
+    const step = 100 / (DURATION_PER_STATUS / TICK_INTERVAL);
     const timer = setInterval(() => {
       if (!isPausedRef.current) {
-        setProgress((prev) => {
-          if (prev >= 100) {
-            handleNext();
-            return 0;
-          }
-          return prev + step;
-        });
+        const next = progressRef.current + step;
+        if (next >= 100) {
+          progressRef.current = 0;
+          setProgress(0);
+          handleNextRef.current();
+        } else {
+          progressRef.current = next;
+          setProgress(next);
+        }
       }
     }, TICK_INTERVAL);
 
     return () => clearInterval(timer);
-  }, [currentIndex, handleNext]);
+  }, [currentIndex]);
 
-  // Keyboard navigation
+  // Keyboard navigation (ignore keys when typing in reply input!)
   useEffect(() => {
     const handleKeyDown = (e) => {
+      const tag = String(e.target?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || e.target?.isContentEditable) {
+        if (e.key === "Escape" && onClose) onClose();
+        return;
+      }
       if (e.key === "ArrowRight") {
         handleNext();
       } else if (e.key === "ArrowLeft") {
@@ -151,6 +163,10 @@ const StatusPlayer = ({
   // Handle Send Reply to Status
   const handleSendReply = () => {
     if (!replyText.trim() || !user?._id || !currentUserId) return;
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "warning", message: "You are offline. Reconnect to reply." }));
+      return;
+    }
 
     const statusContext =
       currentStatus?.type === "text"
@@ -379,15 +395,31 @@ const StatusPlayer = ({
               position: "relative",
             }}
           >
-            <img
-              src={currentStatus.media}
-              alt="Status"
-              style={{
-                maxWidth: "100%",
-                maxHeight: "100%",
-                objectFit: "contain",
-              }}
-            />
+            {currentStatus.type === "video" ? (
+              <video
+                src={currentStatus.media}
+                autoPlay
+                playsInline
+                controls
+                style={{ maxWidth: "100%", maxHeight: "82vh" }}
+              />
+            ) : currentStatus.type === "voice" ? (
+              <Stack spacing={2} alignItems="center" sx={{ px: 3 }}>
+                <Typography variant="h6" sx={{ color: "#fff" }}>🎤 Voice Status</Typography>
+                <audio src={currentStatus.media} autoPlay controls />
+              </Stack>
+            ) : (
+              <img
+                src={currentStatus.media}
+                alt="Status"
+                style={{
+                  maxWidth: "100%",
+                  maxHeight: "100%",
+                  objectFit: "contain",
+                  filter: currentStatus.filter || "none",
+                }}
+              />
+            )}
 
             {/* Optional photo caption */}
             {currentStatus.content && (
@@ -413,7 +445,7 @@ const StatusPlayer = ({
         )}
 
         {/* =================================================================
-            TAP NAVIGATION ZONES (Left 30% / Right 70%) & ARROW BUTTONS
+            TAP NAVIGATION ZONES (Leave center open for video/audio controls!)
             ================================================================= */}
         <Box
           onClick={(e) => {
@@ -422,10 +454,10 @@ const StatusPlayer = ({
           }}
           sx={{
             position: "absolute",
-            top: 0,
-            bottom: 0,
+            top: 80,
+            bottom: currentStatus.type === "video" || currentStatus.type === "voice" ? 130 : 80,
             left: 0,
-            width: "35%",
+            width: currentStatus.type === "video" || currentStatus.type === "voice" ? "18%" : "35%",
             zIndex: 5,
             cursor: "pointer",
           }}
@@ -437,10 +469,10 @@ const StatusPlayer = ({
           }}
           sx={{
             position: "absolute",
-            top: 0,
-            bottom: 0,
+            top: 80,
+            bottom: currentStatus.type === "video" || currentStatus.type === "voice" ? 130 : 80,
             right: 0,
-            width: "65%",
+            width: currentStatus.type === "video" || currentStatus.type === "voice" ? "18%" : "65%",
             zIndex: 5,
             cursor: "pointer",
           }}
@@ -586,6 +618,67 @@ const StatusPlayer = ({
           </Stack>
         )}
       </Box>
+
+      {/* Quick Reactions + Highlight Bar */}
+      <Stack
+        direction="row"
+        spacing={1}
+        justifyContent="center"
+        alignItems="center"
+        sx={{ position: "absolute", bottom: 72, left: 0, right: 0, zIndex: 25 }}
+      >
+        {!isOwn ? (
+          ["❤️", "😂", "😮", "🔥", "👏", "🎉"].map((emoji) => (
+            <IconButton
+              key={emoji}
+              size="small"
+              onClick={async () => {
+                try {
+                  await featuresApi.reactToStatus(currentStatus._id, emoji);
+                  dispatch(showSnackbar({ severity: "success", message: `Reacted ${emoji}` }));
+                } catch (err) {
+                  dispatch(showSnackbar({ severity: "error", message: err?.message || "Could not send reaction" }));
+                }
+              }}
+              sx={{
+                bgcolor: "rgba(0,0,0,0.45)",
+                fontSize: 18,
+                "&:hover": { bgcolor: "rgba(255,255,255,0.22)", transform: "scale(1.2)" },
+              }}
+            >
+              <span>{emoji}</span>
+            </IconButton>
+          ))
+        ) : (
+          <IconButton
+            size="small"
+              onClick={async () => {
+                try {
+                  const res = await featuresApi.toggleStatusHighlight(currentStatus._id, "Highlight");
+                  dispatch(
+                    showSnackbar({
+                      severity: "success",
+                      message: res.data?.data?.isHighlight
+                        ? "Saved to Highlights (kept past 24h)!"
+                        : "Removed from Highlights",
+                    })
+                  );
+                } catch (err) {
+                  dispatch(showSnackbar({ severity: "error", message: err?.message || "Could not update highlight" }));
+                }
+              }}
+            sx={{
+              px: 1.5,
+              borderRadius: 99,
+              bgcolor: "rgba(0,0,0,0.55)",
+              color: "#FFD700",
+              fontSize: 12,
+            }}
+          >
+            <span>{currentStatus?.isHighlight ? "★ Highlighted" : "☆ Save Highlight"}</span>
+          </IconButton>
+        )}
+      </Stack>
 
       {/* =================================================================
           VIEWERS MODAL (Who saw your status)

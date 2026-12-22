@@ -2,6 +2,7 @@ const router = require("express").Router();
 
 const authController = require("../controllers/auth");
 const userController = require("../controllers/user");
+const devicePairController = require("../controllers/devicePair");
 
 router.patch(
   "/update-me",
@@ -65,9 +66,115 @@ router.post(
 );
 
 router.get(
+  "/turn-credentials",
+  authController.protect,
+  userController.getTurnCredentials
+);
+
+router.get(
   "/get-call-logs",
   authController.protect,
   userController.getCallLogs
+);
+
+router.get(
+  "/chat-call-history/:id",
+  authController.protect,
+  userController.getChatCallHistory
+);
+
+router.post(
+  "/decline-call",
+  authController.protect,
+  userController.declineCall
+);
+
+// Friendship & Privacy Management routes
+router.post(
+  "/block-user",
+  authController.protect,
+  userController.blockUser
+);
+
+router.post(
+  "/unblock-user",
+  authController.protect,
+  userController.unblockUser
+);
+
+router.post(
+  "/remove-friend",
+  authController.protect,
+  userController.removeFriend
+);
+
+router.post(
+  "/reject-request",
+  authController.protect,
+  userController.rejectFriendRequest
+);
+
+router.post(
+  "/cancel-request",
+  authController.protect,
+  userController.cancelFriendRequest
+);
+
+// Linked Devices routes (WhatsApp Web style)
+router.get(
+  "/linked-devices",
+  authController.protect,
+  devicePairController.getLinkedDevices
+);
+
+router.delete(
+  "/linked-devices/:deviceId",
+  authController.protect,
+  devicePairController.removeLinkedDevice
+);
+
+// Chat States (Archived, Pinned, Muted) persisted in MongoDB
+router.get(
+  "/chat-states",
+  authController.protect,
+  userController.getChatStates
+);
+
+router.post(
+  "/chat-states/archive",
+  authController.protect,
+  userController.toggleArchiveChat
+);
+
+router.post(
+  "/chat-states/pin",
+  authController.protect,
+  userController.togglePinChat
+);
+
+router.post(
+  "/chat-states/mute",
+  authController.protect,
+  userController.updateMuteChat
+);
+
+// Groups persisted in MongoDB
+router.get(
+  "/groups",
+  authController.protect,
+  userController.getGroups
+);
+
+router.post(
+  "/groups",
+  authController.protect,
+  userController.createGroup
+);
+
+router.delete(
+  "/groups/:id",
+  authController.protect,
+  userController.deleteGroup
 );
 
 module.exports = router;

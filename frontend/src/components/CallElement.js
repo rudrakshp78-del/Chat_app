@@ -65,12 +65,27 @@ const CallLogElement = ({
   online,
   id,
   timestamp,
+  callType,
+  duration,
+  verdict,
   onStartNewCall,
 }) => {
   const theme = useTheme();
   const dispatch = useDispatch();
 
   const avatarSrc = getAvatarUrl(img, name);
+  const isVideo = callType === "video";
+  const durSecs = Number(duration) || 0;
+  const durLabel =
+    durSecs > 0
+      ? ` (${Math.floor(durSecs / 60)}:${String(durSecs % 60).padStart(2, "0")})`
+      : verdict === "Denied"
+      ? " (Declined)"
+      : missed
+      ? incoming
+        ? " (Missed)"
+        : " (No answer)"
+      : "";
 
   return (
     <StyledChatBox
@@ -119,15 +134,18 @@ const CallLogElement = ({
             </Avatar>
           )}
           <Stack spacing={0.3}>
-            <Typography variant="subtitle2">{name}</Typography>
-            <Stack spacing={1} alignItems="center" direction={"row"}>
+            <Typography variant="subtitle2" color={missed && incoming ? "error.main" : "text.primary"}>
+              {name}
+            </Typography>
+            <Stack spacing={0.75} alignItems="center" direction={"row"}>
               {incoming ? (
                 <ArrowDownLeft color={missed ? "red" : "green"} />
               ) : (
                 <ArrowUpRight color={missed ? "red" : "green"} />
               )}
               <Typography variant="caption">
-                {timestamp || "Yesterday 21:24"}
+                {isVideo ? "Video" : "Voice"}
+                {durLabel} • {timestamp || "Recently"}
               </Typography>
             </Stack>
           </Stack>

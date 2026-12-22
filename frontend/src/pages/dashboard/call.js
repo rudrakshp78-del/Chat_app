@@ -17,10 +17,12 @@ import { useTheme } from "@mui/material/styles";
 import { useDispatch, useSelector } from "react-redux";
 import { SimpleBarStyle } from "../../components/Scrollbar";
 import { CallLogElement } from "../../components/CallElement";
-import { CallLogs } from "../../data";
 import StartCall from "../../sections/dashboard/StartCall";
 import { FetchCallLogs } from "../../redux/slices/app";
 import ProfileMenu from "../../layouts/dashboard/ProfileMenu";
+import CallLinksPanel from "../../components/CallLinksPanel";
+
+const EMPTY_LIST = [];
 
 const Call = () => {
   const theme = useTheme();
@@ -28,7 +30,8 @@ const Call = () => {
   const [openDialog, setOpenDialog] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
-  const { call_logs = [], user } = useSelector((state) => state.app);
+  const call_logs = useSelector((state) => state.app.call_logs || EMPTY_LIST);
+  const user = useSelector((state) => state.app.user);
   const { user_id } = useSelector((state) => state.auth);
   const myUserId = (
     user_id ||
@@ -72,6 +75,9 @@ const Call = () => {
         img: otherPerson?.avatar,
         incoming,
         missed: log?.verdict !== "Accepted",
+        callType: log?.callType || "audio",
+        duration: log?.duration || 0,
+        verdict: log?.verdict || "",
         online: otherPerson?.status === "Online",
         timestamp: dateStr,
       };
@@ -112,6 +118,7 @@ const Call = () => {
               <Typography variant="h5">Call Logs</Typography>
               <ProfileMenu />
             </Stack>
+            <CallLinksPanel />
             <Stack sx={{ width: "100%" }}>
               <Search>
                 <SearchIconWrapper>
@@ -152,7 +159,15 @@ const Call = () => {
             <Divider />
             <Stack
               spacing={3}
-              sx={{ flexGrow: 1, overflowY: "auto", height: "100%" }}
+              sx={{
+                flexGrow: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                overflowX: "hidden",
+                height: "100%",
+                touchAction: "pan-y",
+                overscrollBehaviorY: "contain",
+              }}
             >
               <SimpleBarStyle timeout={500} clickOnTrack={false}>
                 <Stack spacing={2}>
@@ -160,13 +175,21 @@ const Call = () => {
                     All Calls
                   </Typography>
                   {/* Call Logs */}
-                  {filteredLogs.map((el, idx) => (
-                    <CallLogElement
-                      key={el.key || el.id || idx}
-                      {...el}
-                      onStartNewCall={() => setOpenDialog(true)}
-                    />
-                  ))}
+                  {filteredLogs.length === 0 ? (
+                    <Typography variant="body2" color="text.secondary" sx={{ textAlign: "center", py: 4 }}>
+                      {searchQuery.trim()
+                        ? "No matching calls found."
+                        : "No call history yet. Tap + to start a voice or video call."}
+                    </Typography>
+                  ) : (
+                    filteredLogs.map((el, idx) => (
+                      <CallLogElement
+                        key={el.key || el.id || idx}
+                        {...el}
+                        onStartNewCall={() => setOpenDialog(true)}
+                      />
+                    ))
+                  )}
                 </Stack>
               </SimpleBarStyle>
             </Stack>

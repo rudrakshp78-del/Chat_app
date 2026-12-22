@@ -23,8 +23,9 @@ import {
   Infinity as InfinityIcon,
 } from "phosphor-react";
 import { useDispatch, useSelector } from "react-redux";
-import { socket } from "../socket";
+import { connectSocket, socket } from "../socket";
 import { showSnackbar } from "../redux/slices/app";
+import getAvatarUrl from "../utils/getAvatarUrl";
 import {
   getChatRetentionMode,
   setChatRetentionMode,
@@ -117,33 +118,57 @@ const UserElement = ({ img, firstName, lastName, online, _id }) => {
       return;
     }
 
-    if (isSent) {
-      // Toggle off / cancel sent state and persist
-      setFriendRequestSent(_id, false, uid);
-      setIsSent(false);
+    if (!socket.connected) {
+      connectSocket(uid);
       dispatch(
         showSnackbar({
-          severity: "info",
-          message: `Friend request removed for ${name}`,
+          severity: "error",
+          message: "You are offline. Reconnecting—please try again.",
         })
       );
-    } else {
-      // Send friend request, change color, and persist
-      setFriendRequestSent(_id, true, uid);
-      setIsSent(true);
+      return;
+    }
 
-      socket.emit(
-        "friend_request",
-        { to: _id, from: uid },
-        () => {
+    if (isSent) {
+      socket.emit("cancel_request", { to: _id }, (res) => {
+        if (res?.status === "error") {
           dispatch(
             showSnackbar({
-              severity: "success",
-              message: `Friend request sent to ${name}`,
+              severity: "error",
+              message: res?.message || `Could not cancel request for ${name}`,
             })
           );
+          return;
         }
-      );
+        setFriendRequestSent(_id, false, uid);
+        setIsSent(false);
+        dispatch(
+          showSnackbar({
+            severity: "info",
+            message: `Friend request cancelled for ${name}`,
+          })
+        );
+      });
+    } else {
+      socket.emit("friend_request", { to: _id }, (res) => {
+        if (res?.status === "error") {
+          dispatch(
+            showSnackbar({
+              severity: "error",
+              message: res?.message || `Could not send request to ${name}`,
+            })
+          );
+          return;
+        }
+        setFriendRequestSent(_id, true, uid);
+        setIsSent(true);
+        dispatch(
+          showSnackbar({
+            severity: "success",
+            message: `Friend request sent to ${name}`,
+          })
+        );
+      });
     }
   };
 
@@ -168,10 +193,10 @@ const UserElement = ({ img, firstName, lastName, online, _id }) => {
               anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
               variant="dot"
             >
-              <Avatar alt={name} src={img} />
+              <Avatar alt={name} src={getAvatarUrl(img, name)} />
             </StyledBadge>
           ) : (
-            <Avatar alt={name} src={img} />
+            <Avatar alt={name} src={getAvatarUrl(img, name)} />
           )}
           <Stack spacing={0.3}>
             <Typography variant="subtitle2">{name}</Typography>
@@ -260,16 +285,36 @@ const FriendRequestElement = ({
     }
 
     const uid = window.localStorage.getItem("user_id");
-    setFriendRequestAccepted(id, true, uid);
-    setIsAccepted(true);
+    if (!socket.connected) {
+      if (uid) connectSocket(uid);
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: "You are offline. Reconnecting—please try again.",
+        })
+      );
+      return;
+    }
 
-    socket.emit("accept_request", { request_id: id });
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: `Accepted friend request from ${name}`,
-      })
-    );
+    socket.emit("accept_request", { request_id: id }, (res) => {
+      if (res?.status === "error") {
+        dispatch(
+          showSnackbar({
+            severity: "error",
+            message: res?.message || `Could not accept request from ${name}`,
+          })
+        );
+        return;
+      }
+      setFriendRequestAccepted(id, true, uid);
+      setIsAccepted(true);
+      dispatch(
+        showSnackbar({
+          severity: "success",
+          message: `Accepted friend request from ${name}`,
+        })
+      );
+    });
   };
 
   return (
@@ -293,10 +338,10 @@ const FriendRequestElement = ({
               anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
               variant="dot"
             >
-              <Avatar alt={name} src={img} />
+              <Avatar alt={name} src={getAvatarUrl(img, name)} />
             </StyledBadge>
           ) : (
-            <Avatar alt={name} src={img} />
+            <Avatar alt={name} src={getAvatarUrl(img, name)} />
           )}
           <Stack spacing={0.3}>
             <Typography variant="subtitle2">{name}</Typography>
@@ -410,6 +455,8 @@ const FriendElement = ({
     }
   };
 
+  React.useEffect(() => () => clearHold(), []);
+
   const startHold = (clientX, clientY) => {
     clearHold();
     holdTimerRef.current = setTimeout(() => {
@@ -503,15 +550,15 @@ const FriendElement = ({
                 anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
                 variant="dot"
               >
-                <Avatar alt={displayName} src={img} />
+                <Avatar alt={displayName} src={getAvatarUrl(img, displayName)} />
               </StyledBadge>
             ) : (
-              <Avatar alt={displayName} src={img} />
+              <Avatar alt={displayName} src={getAvatarUrl(img, displayName)} />
             )}
             <Stack spacing={0.2}>
               <Typography variant="subtitle2">{displayName}</Typography>
               <Typography variant="caption" color="text.secondary">
-                {retentionInfo.badge} {retentionInfo.shortLabel}
+                {retentionInfo.badge}
                 {isMuted ? " • 🔕 Muted" : ""}
               </Typography>
             </Stack>
@@ -522,6 +569,16 @@ const FriendElement = ({
                 const current_user_id = window.localStorage.getItem("user_id");
                 if (!current_user_id) {
                   console.error("User ID not found in localStorage");
+                  return;
+                }
+                if (!socket.connected) {
+                  connectSocket(current_user_id);
+                  dispatch(
+                    showSnackbar({
+                      severity: "info",
+                      message: "Reconnecting to start chat. Please tap again.",
+                    })
+                  );
                   return;
                 }
                 socket.emit("start_conversation", {

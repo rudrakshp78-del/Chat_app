@@ -49,13 +49,53 @@ export const ForwardDialog = ({ open, handleClose, message }) => {
     );
 
     if (targetConv) {
-      socket.emit("text_message", {
-        to: targetConv.user_id,
-        from: currentUserId,
-        message: message?.message || "Forwarded message",
-        conversation_id: targetConv.id,
-        type: message?.subtype || "Text",
-      });
+      if (!socket.connected) {
+        dispatch(
+          showSnackbar({
+            severity: "warning",
+            message: "You are offline. Reconnect to forward messages.",
+          })
+        );
+        return;
+      }
+
+      const subtype = message?.subtype || "Text";
+      const isMediaLike = Boolean(
+        message?.file ||
+          ["Media", "Image", "Video", "Voice", "Audio", "Document", "Doc", "Sticker"].includes(subtype)
+      );
+
+      if (isMediaLike) {
+        socket.emit(
+          "file_message",
+          {
+            to: targetConv.user_id,
+            text: message?.message || "",
+            file: message?.file || "",
+            url: message?.file || "",
+            fileName: message?.fileName || "",
+            duration: message?.duration || 0,
+            song: message?.song || undefined,
+            conversation_id: targetConv.id,
+            type: subtype,
+            forwarded: true,
+          },
+          (res) => {
+            if (res?.status === "error") {
+              dispatch(showSnackbar({ severity: "error", message: res.message || "Forward failed" }));
+            }
+          }
+        );
+      } else {
+        socket.emit("text_message", {
+          to: targetConv.user_id,
+          from: currentUserId,
+          message: message?.message || "Forwarded message",
+          conversation_id: targetConv.id,
+          type: subtype,
+          forwarded: true,
+        });
+      }
 
       dispatch(
         showSnackbar({
@@ -155,18 +195,26 @@ export const ReportDialog = ({ open, handleClose, message }) => {
   const currentUserId = user_id || window.localStorage.getItem("user_id");
 
   const handleReport = () => {
-    socket.emit("report_message", {
-      conversation_id: room_id,
-      message_id: message?.id,
-      reason,
-      reported_by: currentUserId,
-    });
-
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: "Report submitted. Thank you for making our platform safe.",
-      })
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "warning", message: "Reconnect to submit a report." }));
+      return;
+    }
+    socket.emit(
+      "report_message",
+      {
+        conversation_id: room_id,
+        message_id: message?.id,
+        reason,
+        reported_user_id: message?.from,
+      },
+      (res) => {
+        dispatch(
+          showSnackbar({
+            severity: res?.status === "error" ? "error" : "success",
+            message: res?.message || "Report submitted. Thank you for making our platform safe.",
+          })
+        );
+      }
     );
 
     handleClose();
@@ -235,13 +283,17 @@ export const DeleteMessageDialog = ({ open, handleClose, message }) => {
       return;
     }
 
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "warning", message: "You are offline. Reconnect to delete messages." }));
+      return;
+    }
+
     socket.emit(
       "delete_message",
       {
         conversation_id: room_id,
         message_id: message.id,
         delete_for: deleteType, // "me" | "everyone"
-        user_id: current_user_id,
       },
       (res) => {
         if (res?.status === "error") {
@@ -251,26 +303,25 @@ export const DeleteMessageDialog = ({ open, handleClose, message }) => {
               message: res.message || "Failed to delete message",
             })
           );
+          return;
         }
+        dispatch(
+          DeleteDirectMessage({
+            conversation_id: room_id,
+            message_id: message.id,
+            delete_for: deleteType,
+          })
+        );
+        dispatch(
+          showSnackbar({
+            severity: "success",
+            message:
+              deleteType === "everyone"
+                ? "Message deleted for everyone"
+                : "Message deleted for you",
+          })
+        );
       }
-    );
-
-    dispatch(
-      DeleteDirectMessage({
-        conversation_id: room_id,
-        message_id: message.id,
-        delete_for: deleteType,
-      })
-    );
-
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message:
-          deleteType === "everyone"
-            ? "Message deleted for everyone"
-            : "Message deleted for you",
-      })
     );
 
     handleClose();

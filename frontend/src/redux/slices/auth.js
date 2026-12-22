@@ -1,8 +1,10 @@
 import { createSlice } from "@reduxjs/toolkit";
 
 import axios from "../../utils/axios";
-import { showSnackbar } from "./app";
-import { socket, connectSocket } from "../../socket";
+import { SelectConversation, showSnackbar } from "./app";
+import { socket, connectSocket, stopSocketHeartbeat } from "../../socket";
+import { clearMongoChatStores } from "../../utils/chatStatesStore";
+import { BASE_URL } from "../../config";
 
 // ----------------------------------------------------------------------
 
@@ -18,6 +20,8 @@ const initialState = {
   user: null,
   user_id: savedUserId || null,
   email: "",
+  phone: "",
+  verifyChannel: "email",
   error: false,
 };
 
@@ -37,6 +41,7 @@ const slice = createSlice({
       if (typeof window !== "undefined") {
         if (action.payload.token) {
           window.localStorage.setItem("token", action.payload.token);
+          window.localStorage.setItem("accessToken", action.payload.token);
         }
         if (action.payload.user_id) {
           window.localStorage.setItem("user_id", action.payload.user_id);
@@ -44,7 +49,8 @@ const slice = createSlice({
             if (window.AndroidNotificationBridge?.setLoggedInUser) {
               window.AndroidNotificationBridge.setLoggedInUser(
                 action.payload.user_id,
-                action.payload.token || ""
+                action.payload.token || "",
+                BASE_URL
               );
             }
           } catch (e) {}
@@ -70,6 +76,11 @@ const slice = createSlice({
     updateRegisterEmail(state, action) {
       state.email = action.payload.email;
     },
+    updateRegisterTarget(state, action) {
+      state.email = action.payload.email || "";
+      state.phone = action.payload.phone || "";
+      state.verifyChannel = action.payload.channel || "email";
+    },
     updateToken(state, action) {
       const newToken = action.payload.token;
       state.token = newToken;
@@ -80,7 +91,8 @@ const slice = createSlice({
           if (window.AndroidNotificationBridge?.setLoggedInUser && state.user_id) {
             window.AndroidNotificationBridge.setLoggedInUser(
               state.user_id,
-              newToken
+              newToken,
+              BASE_URL
             );
           }
         } catch (e) {}
@@ -116,12 +128,12 @@ export function NewPassword(formValues) {
       const user_id = response.data?.user_id;
 
       // Clear any previous logged-in user's socket & cached state before switching to the reset user
+      const prevUserId =
+        typeof window !== "undefined"
+          ? window.localStorage.getItem("user_id")
+          : null;
       try {
         if (socket) {
-          const prevUserId =
-            typeof window !== "undefined"
-              ? window.localStorage.getItem("user_id")
-              : null;
           if (prevUserId && socket.connected) {
             socket.emit("end", { user_id: prevUserId });
           }
@@ -136,6 +148,9 @@ export function NewPassword(formValues) {
         window.localStorage.removeItem("accessToken");
         window.localStorage.removeItem("user_id");
         window.localStorage.removeItem("trackon_cached_conversations");
+        if (typeof prevUserId === "string" && prevUserId) {
+          window.localStorage.removeItem(`trackon_cached_conversations_${prevUserId}`);
+        }
         window.localStorage.removeItem("redux-root");
         if (token) {
           window.localStorage.setItem("token", token);
@@ -144,6 +159,7 @@ export function NewPassword(formValues) {
         if (user_id) {
           window.localStorage.setItem("user_id", user_id);
         }
+        window.localStorage.setItem("show_permissions_popup", "true");
       }
 
       dispatch(
@@ -273,10 +289,12 @@ export function LoginUser(formValues) {
       if (typeof window !== "undefined") {
         if (token) {
           window.localStorage.setItem("token", token);
+          window.localStorage.setItem("accessToken", token);
         }
         if (user_id) {
           window.localStorage.setItem("user_id", user_id);
         }
+        window.localStorage.setItem("show_permissions_popup", "true");
       }
 
       dispatch(
@@ -351,6 +369,9 @@ export function SocialLogin(socialData) {
       );
       window.localStorage.setItem("user_id", user_id);
       window.localStorage.setItem("token", token);
+      window.localStorage.setItem("accessToken", token);
+      window.localStorage.setItem("show_permissions_popup", "true");
+      connectSocket(user_id);
 
       // Save account in local social account chooser for 1-click future sign-ins
       try {
@@ -391,15 +412,23 @@ export function SocialLogin(socialData) {
     };
 
     try {
-      // 1) Primary social login endpoint
+      // Strictly require a server-verified provider ID token (no insecure password fallback!)
+      if (!socialData?.idToken) {
+        dispatch(
+          showSnackbar({
+            severity: "error",
+            message: `${provider} sign-in requires a verified ID token. Please sign in with email or mobile number.`,
+          })
+        );
+        dispatch(slice.actions.updateIsLoading({ isLoading: false, error: true }));
+        return false;
+      }
+
       const response = await axios.post(
         "/auth/social-login",
         {
-          email: normalizedEmail,
-          firstName,
-          lastName,
+          idToken: socialData.idToken,
           provider,
-          avatar,
         },
         {
           headers: { "Content-Type": "application/json" },
@@ -408,78 +437,31 @@ export function SocialLogin(socialData) {
       completeSocialLogin(response);
       return true;
     } catch (primaryError) {
-      // 2) Fallback if backend hasn't deployed /auth/social-login yet
-      const socialPassword =
-        socialData.password || `SocialAuth#${normalizedEmail}#Tawk`;
-      try {
-        const loginRes = await axios.post(
-          "/auth/login",
-          {
-            email: normalizedEmail,
-            password: socialPassword,
-          },
-          {
-            headers: { "Content-Type": "application/json" },
-          },
-        );
-        completeSocialLogin(loginRes);
-        return true;
-      } catch (loginErr) {
-        try {
-          // Register the social user then log in immediately
-          await axios
-            .post(
-              "/auth/register",
-              {
-                firstName,
-                lastName,
-                email: normalizedEmail,
-                password: socialPassword,
-              },
-              {
-                headers: { "Content-Type": "application/json" },
-              },
-            )
-            .catch(() => {});
-
-          const retryLoginRes = await axios.post(
-            "/auth/login",
-            {
-              email: normalizedEmail,
-              password: socialPassword,
-            },
-            {
-              headers: { "Content-Type": "application/json" },
-            },
-          );
-          completeSocialLogin(retryLoginRes);
-          return true;
-        } catch (fallbackErr) {
-          const errMsg =
-            fallbackErr?.message ||
-            primaryError?.message ||
-            `Could not sign in with ${provider}. If this email is already registered with a password, please enter your password or sign in via the form.`;
-          dispatch(showSnackbar({ severity: "error", message: errMsg }));
-          dispatch(
-            slice.actions.updateIsLoading({ isLoading: false, error: true }),
-          );
-          return false;
-        }
-      }
+      const errMsg =
+        primaryError?.message ||
+        `Could not sign in with ${provider}. Please use email or mobile number login.`;
+      dispatch(showSnackbar({ severity: "error", message: errMsg }));
+      dispatch(
+        slice.actions.updateIsLoading({ isLoading: false, error: true }),
+      );
+      return false;
     }
   };
 }
 
 export function LogoutUser() {
   return async (dispatch, getState) => {
+    const user_id =
+      typeof window !== "undefined" ? window.localStorage.getItem("user_id") : null;
     try {
-      const user_id =
-        typeof window !== "undefined"
-          ? window.localStorage.getItem("user_id")
-          : null;
+      // Revoke current server session best-effort
+      await axios.post("/auth/logout").catch(() => {});
+    } catch {}
+    try {
+      stopSocketHeartbeat();
       if (socket) {
         if (user_id && socket.connected) {
-          socket.emit("end", { user_id });
+          socket.emit("end");
         }
         socket.disconnect();
       }
@@ -488,12 +470,42 @@ export function LogoutUser() {
     }
 
     if (typeof window !== "undefined") {
-      window.localStorage.removeItem("user_id");
-      window.localStorage.removeItem("token");
-      window.localStorage.removeItem("accessToken");
-      window.localStorage.removeItem("trackon_cached_conversations");
+      const exactKeys = [
+        "user_id",
+        "token",
+        "accessToken",
+        "trackon_cached_conversations",
+        "tawk_social_accounts",
+        "verify_email",
+        "verify_phone",
+        "verify_channel",
+        "dev_otp",
+        "redux-root",
+        "trackon_offline_outbox_v1",
+      ];
+      exactKeys.forEach((k) => window.localStorage.removeItem(k));
+      if (user_id) {
+        window.localStorage.removeItem(`trackon_cached_conversations_${user_id}`);
+        window.localStorage.removeItem(`trackon_offline_outbox_v1_${user_id}`);
+      }
+      // Remove any scoped Trackon/E2EE caches belonging to logged-out session
+      try {
+        for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+          const key = window.localStorage.key(i);
+          if (
+            key &&
+            (key.startsWith("trackon_cached_conversations_") ||
+              key.startsWith("trackon_e2ee_") ||
+              key.startsWith("Trackon_"))
+          ) {
+            window.localStorage.removeItem(key);
+          }
+        }
+      } catch {}
     }
 
+    clearMongoChatStores();
+    dispatch(SelectConversation({ room_id: null }));
     dispatch(slice.actions.signOut());
     dispatch(
       showSnackbar({
@@ -508,31 +520,67 @@ export function RegisterUser(formValues) {
   return async (dispatch, getState) => {
     dispatch(slice.actions.updateIsLoading({ isLoading: true, error: false }));
 
+    const channel = formValues.signupChannel === "phone" ? "phone" : "email";
     const normalizedEmail = (formValues.email || "").trim().toLowerCase();
+    const rawPhone = (formValues.phone || "").trim();
+    const countryCode = formValues.countryCode || "+91";
+
+    const payload =
+      channel === "phone"
+        ? {
+            firstName: formValues.firstName,
+            lastName: formValues.lastName,
+            password: formValues.password,
+            signupChannel: "phone",
+            phone: rawPhone,
+            countryCode,
+          }
+        : {
+            firstName: formValues.firstName,
+            lastName: formValues.lastName,
+            password: formValues.password,
+            signupChannel: "email",
+            email: normalizedEmail,
+          };
 
     try {
-      const response = await axios.post(
-        "/auth/register",
-        {
-          ...formValues,
-          email: normalizedEmail,
+      const response = await axios.post("/auth/register", payload, {
+        headers: {
+          "Content-Type": "application/json",
         },
-        {
-          headers: {
-            "Content-Type": "application/json",
-          },
-        },
-      );
+      });
 
       console.log("Register response:", response.data);
+      const serverTarget =
+        response.data?.target ||
+        (channel === "phone"
+          ? rawPhone.startsWith("+")
+            ? rawPhone
+            : `${countryCode}${rawPhone.replace(/\D/g, "")}`
+          : normalizedEmail);
 
       dispatch(
-        slice.actions.updateRegisterEmail({ email: normalizedEmail }),
+        slice.actions.updateRegisterTarget({
+          channel,
+          email: channel === "email" ? serverTarget : "",
+          phone: channel === "phone" ? serverTarget : "",
+        }),
       );
 
       if (typeof window !== "undefined") {
-        window.localStorage.setItem("verify_email", normalizedEmail);
-        if (response.data?.otp || response.data?.dev_otp) {
+        window.localStorage.setItem("verify_channel", channel);
+        if (channel === "phone") {
+          window.localStorage.setItem("verify_phone", serverTarget);
+          window.localStorage.removeItem("verify_email");
+        } else {
+          window.localStorage.setItem("verify_email", serverTarget);
+          window.localStorage.removeItem("verify_phone");
+        }
+        window.localStorage.removeItem("dev_otp");
+        if (
+          process.env.NODE_ENV === "development" &&
+          (response.data?.otp || response.data?.dev_otp)
+        ) {
           window.localStorage.setItem(
             "dev_otp",
             String(response.data?.otp || response.data?.dev_otp),
@@ -545,7 +593,9 @@ export function RegisterUser(formValues) {
           severity: "success",
           message:
             response.data?.message ||
-            "Registration successful! Please verify your email.",
+            (channel === "phone"
+              ? "Registration successful! OTP sent to your mobile number."
+              : "Registration successful! Please verify your email."),
         }),
       );
 
@@ -587,35 +637,46 @@ export function VerifyEmail(formValues) {
 
     dispatch(slice.actions.updateIsLoading({ isLoading: true, error: false }));
 
+    const isPhone = formValues.channel === "phone" || (!formValues.email && Boolean(formValues.phone));
     const normalizedEmail = (formValues.email || "").trim().toLowerCase();
+    const normalizedPhone = (formValues.phone || "").trim();
+
+    const payload = isPhone
+      ? {
+          channel: "phone",
+          phone: normalizedPhone,
+          otp: formValues.otp,
+        }
+      : {
+          channel: "email",
+          email: normalizedEmail,
+          otp: formValues.otp,
+        };
 
     try {
-      const response = await axios.post(
-        "/auth/verify",
-        {
-          ...formValues,
-          email: normalizedEmail,
+      const response = await axios.post("/auth/verify", payload, {
+        headers: {
+          "Content-Type": "application/json",
         },
-        {
-          headers: {
-            "Content-Type": "application/json",
-          },
-        },
-      );
+      });
 
       console.log("Verify response:", response.data);
-      dispatch(slice.actions.updateRegisterEmail({ email: "" }));
+      dispatch(slice.actions.updateRegisterTarget({ email: "", phone: "", channel: "email" }));
 
       if (typeof window !== "undefined") {
         window.localStorage.removeItem("verify_email");
+        window.localStorage.removeItem("verify_phone");
+        window.localStorage.removeItem("verify_channel");
         window.localStorage.removeItem("dev_otp");
         if (response.data?.user_id) {
           window.localStorage.setItem("user_id", response.data.user_id);
         }
         if (response.data?.token) {
           window.localStorage.setItem("token", response.data.token);
+          window.localStorage.setItem("accessToken", response.data.token);
         }
         window.localStorage.setItem("first_time_signup", "true");
+        window.localStorage.setItem("show_permissions_popup", "true");
       }
 
       dispatch(
@@ -663,24 +724,34 @@ export function VerifyEmail(formValues) {
   };
 }
 
-export function ResendOTP(email) {
+export const VerifyOTP = VerifyEmail;
+
+export function ResendOTP(target) {
   return async (dispatch, getState) => {
     dispatch(slice.actions.updateIsLoading({ isLoading: true, error: false }));
 
-    const normalizedEmail = (email || "").trim().toLowerCase();
+    const isObj = target && typeof target === "object";
+    const isPhone = isObj && (target.channel === "phone" || (!target.email && Boolean(target.phone)));
+    const payload = isPhone
+      ? {
+          channel: "phone",
+          phone: String(target.phone || "").trim(),
+          countryCode: target.countryCode || "+91",
+        }
+      : {
+          channel: "email",
+          email: String(isObj ? target.email || "" : target || "").trim().toLowerCase(),
+        };
 
     try {
-      const response = await axios.post(
-        "/auth/resend-otp",
-        { email: normalizedEmail },
-        {
-          headers: {
-            "Content-Type": "application/json",
-          },
+      const response = await axios.post("/auth/resend-otp", payload, {
+        headers: {
+          "Content-Type": "application/json",
         },
-      );
+      });
 
       if (
+        process.env.NODE_ENV === "development" &&
         typeof window !== "undefined" &&
         (response.data?.otp || response.data?.dev_otp)
       ) {

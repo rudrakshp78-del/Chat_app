@@ -11,31 +11,45 @@ import {
   CircularProgress,
 } from "@mui/material";
 import { useTheme, alpha } from "@mui/material/styles";
+import { featuresApi } from "../../utils/featuresApi";
 import { useDispatch, useSelector } from "react-redux";
 import {
   ArrowBendUpLeft,
   ArrowBendUpRight,
+  ArrowDownLeft,
+  ArrowUpRight,
   Check,
   Checks,
+  Copy,
   DotsThreeVertical,
   DownloadSimple,
   ShareNetwork,
   FileText,
+  Lock,
   Microphone,
   MusicNotes,
   Pause,
+  Phone,
+  PhoneSlash,
   Play,
+  PencilSimple,
   Prohibit,
+  PushPin,
+  Translate,
   Smiley,
   Star,
   Trash,
+  VideoCamera,
   WarningOctagon,
 } from "phosphor-react";
 
 import { fMessageTime } from "../../utils/formatTime";
+import { decryptTextMessage, getCachedRemotePublicKey } from "../../utils/e2eeCrypto";
 import { playSongPreview, stopAllSongPreviews } from "../../utils/storyMusicPlayer";
 import { socket } from "../../socket";
 import { showSnackbar } from "../../redux/slices/app";
+import { StartAudioCall } from "../../redux/slices/audioCall";
+import { StartVideoCall } from "../../redux/slices/videoCall";
 import FullScreenImageViewer from "../FullScreenImageViewer";
 import {
   SetReplyingTo,
@@ -54,6 +68,17 @@ import {
 ========================= */
 
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+const getSafeMediaUrl = (rawUrl) => {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  const url = rawUrl.trim();
+  if (/^https?:\/\//i.test(url)) return url;
+  if (/^blob:/i.test(url)) return url;
+  if (/^data:(image\/(png|jpe?g|webp|gif)|video\/|audio\/|application\/pdf);/i.test(url)) {
+    return url;
+  }
+  return "";
+};
 
 const MessageOptions = ({ el, externalAnchorEl, setExternalAnchorEl }) => {
   const dispatch = useDispatch();
@@ -83,18 +108,31 @@ const MessageOptions = ({ el, externalAnchorEl, setExternalAnchorEl }) => {
   const handleQuickReact = (emoji) => {
     handleClose();
     if (!el?.id) return;
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "error", message: "You are offline. Cannot react right now." }));
+      return;
+    }
     const newReaction = el.reaction === emoji ? "" : emoji;
-    socket.emit("react_message", {
-      conversation_id: room_id,
-      message_id: el.id,
-      reaction: newReaction,
-    });
-    dispatch(
-      ReactDirectMessage({
+    socket.emit(
+      "react_message",
+      {
         conversation_id: room_id,
         message_id: el.id,
         reaction: newReaction,
-      })
+      },
+      (res) => {
+        if (res?.status === "error") {
+          dispatch(showSnackbar({ severity: "error", message: res?.message || "Reaction failed." }));
+          return;
+        }
+        dispatch(
+          ReactDirectMessage({
+            conversation_id: room_id,
+            message_id: el.id,
+            reaction: newReaction,
+          })
+        );
+      }
     );
   };
 
@@ -116,24 +154,116 @@ const MessageOptions = ({ el, externalAnchorEl, setExternalAnchorEl }) => {
         setOpenForward(true);
         break;
 
+      case "copy":
+        if (el?.message && typeof navigator !== "undefined" && navigator.clipboard) {
+          navigator.clipboard
+            .writeText(String(el.message))
+            .then(() => {
+              dispatch(showSnackbar({ severity: "success", message: "Message copied" }));
+            })
+            .catch(() => {
+              dispatch(showSnackbar({ severity: "error", message: "Could not copy message" }));
+            });
+        }
+        break;
+
+      case "pin":
+        if (el?.id && room_id) {
+          if (!socket.connected) {
+            dispatch(showSnackbar({ severity: "error", message: "You are offline. Cannot update pin." }));
+            break;
+          }
+          socket.emit(
+            "pin_message",
+            { conversation_id: room_id, message_id: el.id },
+            (res) => {
+              if (res?.status === "error") {
+                dispatch(showSnackbar({ severity: "error", message: res?.message || "Could not pin message." }));
+                return;
+              }
+              dispatch(showSnackbar({ severity: "info", message: el.pinned ? "Message unpinned" : "Message pinned" }));
+            }
+          );
+        }
+        break;
+
+      case "edit":
+        if (el?.id && room_id && el?.outgoing && !el?.deleted) {
+          if (!socket.connected) {
+            dispatch(showSnackbar({ severity: "error", message: "You are offline. Cannot edit message." }));
+            break;
+          }
+          const updated = window.prompt("Edit message:", el.message || "");
+          if (updated && updated.trim() && updated.trim() !== el.message) {
+            socket.emit(
+              "edit_message",
+              {
+                conversation_id: room_id,
+                message_id: el.id,
+                new_text: updated.trim(),
+              },
+              (res) => {
+                if (res?.status === "error") {
+                  dispatch(showSnackbar({ severity: "error", message: res?.message || "Edit failed (15 min limit?)." }));
+                }
+              }
+            );
+          }
+        }
+        break;
+
+      case "translate":
+        if (el?.message) {
+          const lang = window.prompt("Translate to language code (hi, en, es, fr, pt, ar, de, id):", "hi");
+          if (lang) {
+            featuresApi
+              .translateMessage(el.message, lang.trim())
+              .then((res) => {
+                dispatch(
+                  showSnackbar({
+                    severity: "info",
+                    message: res.data?.translated || "Translation unavailable",
+                  })
+                );
+              })
+              .catch(() => {
+                dispatch(showSnackbar({ severity: "error", message: "Translation failed" }));
+              });
+          }
+        }
+        break;
+
       case "star":
         if (el?.id) {
-          socket.emit("star_message", {
-            conversation_id: room_id,
-            message_id: el.id,
-          });
-          dispatch(
-            StarDirectMessage({
+          if (!socket.connected) {
+            dispatch(showSnackbar({ severity: "error", message: "You are offline. Cannot update star." }));
+            break;
+          }
+          socket.emit(
+            "star_message",
+            {
               conversation_id: room_id,
               message_id: el.id,
-              starred: !el.starred,
-            })
-          );
-          dispatch(
-            showSnackbar({
-              severity: "success",
-              message: el.starred ? "Message unstarred" : "Message starred",
-            })
+            },
+            (res) => {
+              if (res?.status === "error") {
+                dispatch(showSnackbar({ severity: "error", message: res?.message || "Could not star message." }));
+                return;
+              }
+              dispatch(
+                StarDirectMessage({
+                  conversation_id: room_id,
+                  message_id: el.id,
+                  starred: !el.starred,
+                })
+              );
+              dispatch(
+                showSnackbar({
+                  severity: "success",
+                  message: el.starred ? "Message unstarred" : "Message starred",
+                })
+              );
+            }
           );
         }
         break;
@@ -224,6 +354,32 @@ const MessageOptions = ({ el, externalAnchorEl, setExternalAnchorEl }) => {
               <Typography variant="body2">Forward message</Typography>
             </MenuItem>
 
+            <MenuItem onClick={() => handleAction("pin")} sx={{ gap: 1.5 }}>
+              <PushPin size={18} weight={el?.pinned ? "fill" : "regular"} />
+              <Typography variant="body2">{el?.pinned ? "Unpin message" : "Pin message"}</Typography>
+            </MenuItem>
+
+            {el?.outgoing && el?.subtype === "Text" && (
+              <MenuItem onClick={() => handleAction("edit")} sx={{ gap: 1.5 }}>
+                <PencilSimple size={18} />
+                <Typography variant="body2">Edit message</Typography>
+              </MenuItem>
+            )}
+
+            {el?.message && (
+              <MenuItem onClick={() => handleAction("copy")} sx={{ gap: 1.5 }}>
+                <Copy size={18} />
+                <Typography variant="body2">Copy</Typography>
+              </MenuItem>
+            )}
+
+            {el?.message && (
+              <MenuItem onClick={() => handleAction("translate")} sx={{ gap: 1.5 }}>
+                <Translate size={18} />
+                <Typography variant="body2">Translate</Typography>
+              </MenuItem>
+            )}
+
             <MenuItem onClick={() => handleAction("star")} sx={{ gap: 1.5 }}>
               <Star
                 size={18}
@@ -307,21 +463,23 @@ const HOLD_DURATION_MS = 750; // ~1 second hold to open options menu
 const MessageBubble = ({ el, children }) => {
   const theme = useTheme();
   const dispatch = useDispatch();
-  const { room_id } = useSelector((state) => state.app);
+  const room_id = useSelector((state) => state.app.room_id);
 
   const bubbleRef = React.useRef(null);
+  const replyIconRef = React.useRef(null);
   const longPressTimerRef = React.useRef(null);
   const gestureRef = React.useRef({
     active: false,
     startX: 0,
     startY: 0,
     swiping: false,
+    rejected: false,
     longPressed: false,
+    offset: 0,
+    rafId: 0,
   });
 
   const [externalAnchorEl, setExternalAnchorEl] = React.useState(null);
-  const [swipeOffset, setSwipeOffset] = React.useState(0);
-  const [isSwiping, setIsSwiping] = React.useState(false);
 
   const clearHoldTimer = () => {
     if (longPressTimerRef.current) {
@@ -331,17 +489,62 @@ const MessageBubble = ({ el, children }) => {
   };
 
   React.useEffect(() => {
-    return () => clearHoldTimer();
+    return () => {
+      clearHoldTimer();
+      const rafId = gestureRef.current.rafId;
+      if (rafId && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, []);
 
-  const startGesture = (clientX, clientY) => {
+  const elRef = React.useRef(el);
+  elRef.current = el;
+
+  const applySwipeDom = React.useCallback((offset, animate = false) => {
+    const bubbleEl = bubbleRef.current;
+    if (bubbleEl) {
+      bubbleEl.style.transition = animate
+        ? "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)"
+        : "none";
+      bubbleEl.style.transform =
+        offset !== 0 ? `translate3d(${offset}px, 0, 0)` : "translate3d(0px, 0, 0)";
+    }
+
+    const iconEl = replyIconRef.current;
+    if (iconEl) {
+      const absOffset = Math.abs(offset);
+      const progress = Math.min(1, absOffset / SWIPE_REPLY_THRESHOLD);
+      const ready = absOffset >= SWIPE_REPLY_THRESHOLD;
+      if (offset > 0) {
+        iconEl.style.left = elRef.current?.incoming ? "4px" : "auto";
+        iconEl.style.right = elRef.current?.incoming ? "auto" : "calc(75% + 12px)";
+      } else if (offset < 0) {
+        iconEl.style.left = "auto";
+        iconEl.style.right = "8px";
+      }
+      iconEl.style.visibility = offset !== 0 || animate ? "visible" : "hidden";
+      iconEl.style.opacity = String(offset !== 0 ? progress : 0);
+      iconEl.style.transform = `scale(${0.6 + progress * 0.45})`;
+      iconEl.dataset.ready = ready ? "true" : "false";
+    }
+  }, []);
+
+  const startGesture = React.useCallback((clientX, clientY) => {
     clearHoldTimer();
+    const g = gestureRef.current;
+    if (g.rafId && typeof window !== "undefined") {
+      window.cancelAnimationFrame(g.rafId);
+    }
     gestureRef.current = {
       active: true,
       startX: clientX,
       startY: clientY,
       swiping: false,
+      rejected: false,
       longPressed: false,
+      offset: 0,
+      rafId: 0,
     };
 
     longPressTimerRef.current = setTimeout(() => {
@@ -354,54 +557,128 @@ const MessageBubble = ({ el, children }) => {
         setExternalAnchorEl(bubbleRef.current);
       }
     }, HOLD_DURATION_MS);
-  };
+  }, []);
 
-  const moveGesture = (clientX, clientY) => {
-    if (!gestureRef.current.active) return;
+  const moveGesture = React.useCallback(
+    (clientX, clientY, originalEvent) => {
+      const g = gestureRef.current;
+      if (!g.active || g.rejected) return;
 
-    const dx = clientX - gestureRef.current.startX;
-    const dy = clientY - gestureRef.current.startY;
+      const dx = clientX - g.startX;
+      const dy = clientY - g.startY;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
 
-    // Cancel hold timer if finger/mouse moves significantly
-    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-      clearHoldTimer();
-    }
-
-    if (el?.deleted) return;
-
-    // Horizontal slide to reply (like WhatsApp)
-    if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-      // Allow sliding right on any message, or sliding left on outgoing messages
-      if (dx > 0) {
-        gestureRef.current.swiping = true;
-        setIsSwiping(true);
-        const damped = Math.min(72, (dx - 10) * 0.75);
-        setSwipeOffset(damped);
-      } else if (dx < 0 && !el.incoming) {
-        gestureRef.current.swiping = true;
-        setIsSwiping(true);
-        const damped = Math.max(-72, (dx + 10) * 0.75);
-        setSwipeOffset(damped);
+      // Cancel hold timer if finger/mouse moves significantly
+      if (absDx > 8 || absDy > 8) {
+        clearHoldTimer();
       }
-    }
-  };
 
-  const endGesture = () => {
-    clearHoldTimer();
-    if (gestureRef.current.swiping) {
-      if (Math.abs(swipeOffset) >= SWIPE_REPLY_THRESHOLD && !el?.deleted) {
+      const currentEl = elRef.current;
+      if (currentEl?.deleted) return;
+
+      if (!g.swiping) {
+        if (absDy > 10 && absDy > absDx * 1.15) {
+          g.rejected = true;
+          return;
+        }
+        const canSwipeDir = dx > 0 || (dx < 0 && !currentEl?.incoming);
+        if (absDx > 8 && absDx > absDy * 1.15 && canSwipeDir) {
+          g.swiping = true;
+        } else {
+          return;
+        }
+      }
+
+      if (originalEvent?.cancelable) {
+        originalEvent.preventDefault();
+      }
+
+      const damped =
+        dx > 0
+          ? Math.min(72, Math.max(0, (dx - 8) * 0.75))
+          : !currentEl?.incoming
+          ? Math.max(-72, Math.min(0, (dx + 8) * 0.75))
+          : 0;
+      g.offset = damped;
+
+      if (!g.rafId && typeof window !== "undefined") {
+        g.rafId = window.requestAnimationFrame(() => {
+          gestureRef.current.rafId = 0;
+          if (!gestureRef.current.active || !gestureRef.current.swiping) return;
+          applySwipeDom(gestureRef.current.offset, false);
+        });
+      }
+    },
+    [applySwipeDom]
+  );
+
+  const endGesture = React.useCallback(
+    (cancelled = false) => {
+      clearHoldTimer();
+      const g = gestureRef.current;
+      if (g.rafId && typeof window !== "undefined") {
+        window.cancelAnimationFrame(g.rafId);
+        g.rafId = 0;
+      }
+
+      const wasSwiping = g.swiping;
+      const finalOffset = g.offset;
+      const currentEl = elRef.current;
+
+      if (
+        !cancelled &&
+        wasSwiping &&
+        Math.abs(finalOffset) >= SWIPE_REPLY_THRESHOLD &&
+        !currentEl?.deleted
+      ) {
         if (typeof navigator !== "undefined" && navigator.vibrate) {
           navigator.vibrate(25);
         }
-        dispatch(SetReplyingTo(el));
+        dispatch(SetReplyingTo(currentEl));
         window.dispatchEvent(new CustomEvent("focus_chat_input"));
       }
-    }
-    gestureRef.current.active = false;
-    gestureRef.current.swiping = false;
-    setIsSwiping(false);
-    setSwipeOffset(0);
-  };
+
+      g.active = false;
+      g.swiping = false;
+      g.rejected = false;
+      g.offset = 0;
+      if (wasSwiping) {
+        applySwipeDom(0, true);
+      }
+    },
+    [applySwipeDom, dispatch]
+  );
+
+  React.useEffect(() => {
+    const bubbleEl = bubbleRef.current;
+    if (!bubbleEl) return undefined;
+
+    const onTouchStart = (e) => {
+      if (e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      if (touch) startGesture(touch.clientX, touch.clientY);
+    };
+    const onTouchMove = (e) => {
+      if (e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      if (touch) moveGesture(touch.clientX, touch.clientY, e);
+    };
+    const onTouchEnd = () => endGesture(false);
+    const onTouchCancel = () => endGesture(true);
+
+    bubbleEl.addEventListener("touchstart", onTouchStart, { passive: true });
+    bubbleEl.addEventListener("touchmove", onTouchMove, { passive: false });
+    bubbleEl.addEventListener("touchend", onTouchEnd, { passive: true });
+    bubbleEl.addEventListener("touchcancel", onTouchCancel, { passive: true });
+
+    return () => {
+      bubbleEl.removeEventListener("touchstart", onTouchStart);
+      bubbleEl.removeEventListener("touchmove", onTouchMove);
+      bubbleEl.removeEventListener("touchend", onTouchEnd);
+      bubbleEl.removeEventListener("touchcancel", onTouchCancel);
+    };
+  }, [startGesture, moveGesture, endGesture]);
 
   const handleContextMenu = (e) => {
     e.preventDefault();
@@ -412,25 +689,32 @@ const MessageBubble = ({ el, children }) => {
 
   const handleToggleReaction = () => {
     if (!el?.id || !el?.reaction) return;
-    socket.emit("react_message", {
-      conversation_id: room_id,
-      message_id: el.id,
-      reaction: "",
-    });
-    dispatch(
-      ReactDirectMessage({
+    if (!socket.connected) {
+      dispatch(showSnackbar({ severity: "error", message: "You are offline." }));
+      return;
+    }
+    socket.emit(
+      "react_message",
+      {
         conversation_id: room_id,
         message_id: el.id,
         reaction: "",
-      })
+      },
+      (res) => {
+        if (res?.status === "error") {
+          dispatch(showSnackbar({ severity: "error", message: res?.message || "Could not remove reaction." }));
+          return;
+        }
+        dispatch(
+          ReactDirectMessage({
+            conversation_id: room_id,
+            message_id: el.id,
+            reaction: "",
+          })
+        );
+      }
     );
   };
-
-  const swipeProgress = Math.min(
-    1,
-    Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD
-  );
-  const isReadyToReply = Math.abs(swipeOffset) >= SWIPE_REPLY_THRESHOLD;
 
   return (
     <Stack
@@ -445,13 +729,14 @@ const MessageBubble = ({ el, children }) => {
       }}
     >
       {/* WhatsApp Slide-to-Reply Indicator Icon */}
-      {swipeOffset !== 0 && !el.deleted && (
+      {!el.deleted && (
         <Box
+          ref={replyIconRef}
+          data-ready="false"
           sx={{
             position: "absolute",
-            ...(swipeOffset > 0
-              ? { left: el.incoming ? 4 : "auto", right: el.incoming ? "auto" : "calc(75% + 12px)" }
-              : { right: 8 }),
+            left: el.incoming ? 4 : "auto",
+            right: el.incoming ? "auto" : "calc(75% + 12px)",
             zIndex: 2,
             width: 34,
             height: 34,
@@ -459,15 +744,20 @@ const MessageBubble = ({ el, children }) => {
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            bgcolor: isReadyToReply
-              ? theme.palette.primary.main
-              : alpha(theme.palette.background.paper, 0.9),
-            color: isReadyToReply ? "#fff" : theme.palette.text.secondary,
+            bgcolor: alpha(theme.palette.background.paper, 0.9),
+            color: theme.palette.text.secondary,
+            '&[data-ready="true"]': {
+              bgcolor: theme.palette.primary.main,
+              color: "#fff",
+            },
             boxShadow: "0 2px 6px rgba(0,0,0,0.2)",
-            opacity: swipeProgress,
-            transform: `scale(${0.6 + swipeProgress * 0.45})`,
-            transition: "background-color 0.15s ease, color 0.15s ease",
+            visibility: "hidden",
+            opacity: 0,
+            transform: "scale(0.6)",
+            transition:
+              "background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease",
             pointerEvents: "none",
+            willChange: "transform, opacity",
           }}
         >
           <ArrowBendUpLeft size={18} weight="bold" />
@@ -477,24 +767,18 @@ const MessageBubble = ({ el, children }) => {
       <Box
         ref={bubbleRef}
         onContextMenu={handleContextMenu}
-        onTouchStart={(e) => {
-          const touch = e.touches[0];
-          if (touch) startGesture(touch.clientX, touch.clientY);
-        }}
-        onTouchMove={(e) => {
-          const touch = e.touches[0];
-          if (touch) moveGesture(touch.clientX, touch.clientY);
-        }}
-        onTouchEnd={endGesture}
-        onTouchCancel={endGesture}
         onMouseDown={(e) => {
           if (e.button === 0) startGesture(e.clientX, e.clientY);
         }}
         onMouseMove={(e) => {
-          if (gestureRef.current.active) moveGesture(e.clientX, e.clientY);
+          if (gestureRef.current.active) moveGesture(e.clientX, e.clientY, e);
         }}
-        onMouseUp={endGesture}
-        onMouseLeave={endGesture}
+        onMouseUp={() => {
+          if (gestureRef.current.active) endGesture(false);
+        }}
+        onMouseLeave={() => {
+          if (gestureRef.current.active) endGesture(true);
+        }}
         sx={{
           position: "relative",
           width: "fit-content",
@@ -506,11 +790,8 @@ const MessageBubble = ({ el, children }) => {
           userSelect: "none",
           WebkitUserSelect: "none",
           cursor: "grab",
-          transform:
-            swipeOffset !== 0 ? `translateX(${swipeOffset}px)` : "none",
-          transition: isSwiping
-            ? "none"
-            : "transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1)",
+          willChange: "transform",
+          transition: "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
           backgroundColor: el.incoming
             ? theme.palette.background.default
             : theme.palette.primary.main,
@@ -744,8 +1025,35 @@ const DeletedMsg = ({ el }) => {
    TEXT MESSAGE
 ========================= */
 
+const useDecryptedText = (el) => {
+  const authUserId = useSelector((state) => state.auth?.user_id);
+  const raw = el?.message || "";
+  const isCipher = Boolean(typeof raw === "string" && raw.startsWith("e2ee:"));
+  const [displayText, setDisplayText] = React.useState(isCipher ? "Decrypting..." : raw);
+
+  React.useEffect(() => {
+    if (!isCipher) {
+      setDisplayText(raw);
+      return undefined;
+    }
+    let active = true;
+    const myId = String(authUserId || (typeof window !== "undefined" ? window.localStorage.getItem("user_id") : "") || "");
+    const partnerId = el?.outgoing ? el?.to : el?.from;
+    const fallbackPub = partnerId ? getCachedRemotePublicKey(partnerId) : "";
+    decryptTextMessage(myId, raw, el?.encryptionMeta, fallbackPub, Boolean(el?.outgoing)).then((plain) => {
+      if (active) setDisplayText(plain);
+    });
+    return () => {
+      active = false;
+    };
+  }, [raw, isCipher, authUserId, el?.encryptionMeta, el?.outgoing, el?.from, el?.to]);
+
+  return { displayText, isEncrypted: Boolean(el?.encrypted || isCipher) };
+};
+
 const TextMsg = ({ el }) => {
   const theme = useTheme();
+  const { displayText, isEncrypted } = useDecryptedText(el);
 
   if (el?.deleted) {
     return <DeletedMsg el={el} />;
@@ -753,16 +1061,31 @@ const TextMsg = ({ el }) => {
 
   return (
     <MessageBubble el={el}>
-      <Typography
-        variant="body2"
-        sx={{
-          color: el.incoming ? theme.palette.text.primary : "#fff",
-          wordBreak: "break-word",
-          overflowWrap: "anywhere",
-        }}
-      >
-        {el.message}
-      </Typography>
+      <Stack direction="row" spacing={0.5} alignItems="flex-start">
+        {isEncrypted && (
+          <Lock
+            size={12}
+            weight="fill"
+            title="End-to-end encrypted"
+            style={{
+              marginTop: 4,
+              flexShrink: 0,
+              opacity: 0.78,
+              color: el.incoming ? theme.palette.success.main : "#ffffff",
+            }}
+          />
+        )}
+        <Typography
+          variant="body2"
+          sx={{
+            color: el.incoming ? theme.palette.text.primary : "#fff",
+            wordBreak: "break-word",
+            overflowWrap: "anywhere",
+          }}
+        >
+          {displayText}
+        </Typography>
+      </Stack>
     </MessageBubble>
   );
 };
@@ -775,7 +1098,9 @@ const MediaMsg = ({ el }) => {
   const theme = useTheme();
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [openViewer, setOpenViewer] = React.useState(false);
-  const { current_messages } = useSelector((state) => state.conversation.direct_chat);
+  const { current_messages, current_conversation } = useSelector(
+    (state) => state.conversation.direct_chat
+  );
 
   const allMediaImages = React.useMemo(() => {
     if (!Array.isArray(current_messages)) return [];
@@ -786,30 +1111,37 @@ const MediaMsg = ({ el }) => {
         const type = String(m.type || "").toLowerCase();
         const isImageType =
           sub === "media" || sub === "img" || sub === "image" || type === "media";
-        return isImageType && Boolean(m.file || m.img);
+        return isImageType && Boolean(m.file || m.img || m.fileUrl || m.url);
       })
       .map((m) => {
-        const mediaSrc = m.file || m.img;
+        const mediaSrc = m.file || m.img || m.fileUrl || m.url;
         const formattedTime = fMessageTime(m.created_at || m.time);
-        const senderLabel = m.incoming ? "Received" : "You";
+        const senderLabel = m.incoming
+          ? current_conversation?.name || "Contact"
+          : "You";
         return {
-          id: m.id,
+          id: m.id || m._id,
           src: mediaSrc,
           url: mediaSrc,
-          title: m.fileName || m.message || "Shared photo",
+          title:
+            m.fileName ||
+            m.message ||
+            (m.incoming ? `${current_conversation?.name || "Photo"}` : "You"),
           subtitle: formattedTime ? `${senderLabel} • ${formattedTime}` : senderLabel,
           timestamp: m.created_at || m.time,
           sender: senderLabel,
+          caption: m.message || "",
         };
       });
-  }, [current_messages]);
+  }, [current_messages, current_conversation]);
 
   const initialIndex = React.useMemo(() => {
-    if (el?.id) {
-      const byId = allMediaImages.findIndex((img) => img.id === el.id);
+    const targetId = el?.id || el?._id;
+    if (targetId) {
+      const byId = allMediaImages.findIndex((img) => img.id === targetId);
       if (byId >= 0) return byId;
     }
-    const targetUrl = el?.img || el?.file;
+    const targetUrl = el?.img || el?.file || el?.fileUrl || el?.url;
     const idx = allMediaImages.findIndex(
       (img) => img.src === targetUrl || img.url === targetUrl
     );
@@ -844,11 +1176,17 @@ const MediaMsg = ({ el }) => {
         <Stack spacing={1}>
           <Box
             component="img"
-            src={el.img || el.file}
+            src={getSafeMediaUrl(el.img || el.file || el.fileUrl || el.url)}
             alt={el.message || "Shared photo"}
+            loading="lazy"
+            onError={(e) => {
+              e.currentTarget.style.display = "none";
+            }}
             onClick={(e) => {
               e.stopPropagation();
-              setOpenViewer(true);
+              if (getSafeMediaUrl(el.img || el.file || el.fileUrl || el.url)) {
+                setOpenViewer(true);
+              }
             }}
             sx={{
               display: "block",
@@ -856,14 +1194,16 @@ const MediaMsg = ({ el }) => {
               maxWidth: 290,
               height: "auto",
               maxHeight: 320,
-              objectFit: "contain",
+              objectFit: "cover",
               borderRadius: 1.5,
-              bgcolor: "rgba(0,0,0,0.06)",
               cursor: "pointer",
               transition: "transform 0.15s ease, filter 0.15s ease",
               "&:hover": {
-                filter: "brightness(0.95)",
+                filter: "brightness(0.96)",
                 transform: "scale(1.008)",
+              },
+              "&:active": {
+                transform: "scale(0.99)",
               },
             }}
           />
@@ -950,26 +1290,49 @@ const MediaMsg = ({ el }) => {
         <FullScreenImageViewer
           open={openViewer}
           onClose={() => setOpenViewer(false)}
-          src={el.img || el.file}
+          src={el.img || el.file || el.fileUrl || el.url}
           images={
             allMediaImages.length > 0
               ? allMediaImages
               : [
                   {
-                    src: el.img || el.file,
-                    url: el.img || el.file,
-                    title: el.fileName || el.message || "Shared photo",
-                    subtitle: `${el.incoming ? "Received" : "You"}${
+                    id: el.id || el._id,
+                    src: el.img || el.file || el.fileUrl || el.url,
+                    url: el.img || el.file || el.fileUrl || el.url,
+                    title:
+                      el.fileName ||
+                      el.message ||
+                      (el.incoming ? current_conversation?.name || "Photo" : "You"),
+                    subtitle: `${
+                      el.incoming ? current_conversation?.name || "Contact" : "You"
+                    }${
                       fMessageTime(el.created_at || el.time)
                         ? ` • ${fMessageTime(el.created_at || el.time)}`
                         : ""
                     }`,
                     timestamp: el.created_at || el.time,
-                    sender: el.incoming ? "Received" : "You",
+                    sender: el.incoming
+                      ? current_conversation?.name || "Contact"
+                      : "You",
+                    caption: el.message || "",
                   },
                 ]
           }
           initialIndex={initialIndex}
+          title={
+            el.fileName ||
+            el.message ||
+            (el.incoming ? current_conversation?.name || "Photo" : "You")
+          }
+          subtitle={
+            fMessageTime(el.created_at || el.time)
+              ? `${
+                  el.incoming ? current_conversation?.name || "Contact" : "You"
+                } • ${fMessageTime(el.created_at || el.time)}`
+              : el.incoming
+              ? current_conversation?.name || "Contact"
+              : "You"
+          }
         />
       )}
     </>
@@ -982,6 +1345,7 @@ const MediaMsg = ({ el }) => {
 
 const ReplyMsg = ({ el }) => {
   const theme = useTheme();
+  const { displayText, isEncrypted } = useDecryptedText(el);
 
   if (el?.deleted) {
     return <DeletedMsg el={el} />;
@@ -989,16 +1353,31 @@ const ReplyMsg = ({ el }) => {
 
   return (
     <MessageBubble el={el}>
-      <Typography
-        variant="body2"
-        sx={{
-          color: el.incoming ? theme.palette.text.primary : "#fff",
-          wordBreak: "break-word",
-          overflowWrap: "anywhere",
-        }}
-      >
-        {el.message}
-      </Typography>
+      <Stack direction="row" spacing={0.5} alignItems="flex-start">
+        {isEncrypted && (
+          <Lock
+            size={12}
+            weight="fill"
+            title="End-to-end encrypted"
+            style={{
+              marginTop: 4,
+              flexShrink: 0,
+              opacity: 0.78,
+              color: el.incoming ? theme.palette.success.main : "#ffffff",
+            }}
+          />
+        )}
+        <Typography
+          variant="body2"
+          sx={{
+            color: el.incoming ? theme.palette.text.primary : "#fff",
+            wordBreak: "break-word",
+            overflowWrap: "anywhere",
+          }}
+        >
+          {displayText}
+        </Typography>
+      </Stack>
     </MessageBubble>
   );
 };
@@ -1048,7 +1427,14 @@ const LinkMsg = ({ el }) => {
 
           <Stack spacing={0.75} mt={el.preview ? 1.5 : 0}>
             <Link
-              href={el.message?.startsWith("http") ? el.message : `https://${el.message}`}
+              href={(() => {
+                const raw = String(el.message || "").trim();
+                if (/^https?:\/\//i.test(raw)) return raw;
+                if (/^[a-z0-9-]+\.[a-z]{2,}/i.test(raw) && !/^(javascript|data|vbscript):/i.test(raw)) {
+                  return `https://${raw}`;
+                }
+                return "#";
+              })()}
               target="_blank"
               rel="noopener noreferrer"
               underline="hover"
@@ -1097,7 +1483,7 @@ const VideoMsg = ({ el }) => {
     return <DeletedMsg el={el} />;
   }
 
-  const videoSrc = el.file || el.url || el.img;
+  const videoSrc = getSafeMediaUrl(el.file || el.url || el.img);
   const fileName = el.fileName || el.message || "Shared video";
 
   const handleShare = async (e) => {
@@ -1292,10 +1678,10 @@ const DocMsg = ({ el }) => {
             {displayDocName}
           </Typography>
 
-          {el.file && (
+          {getSafeMediaUrl(el.file) && (
             <IconButton
               component="a"
-              href={el.file}
+              href={getSafeMediaUrl(el.file)}
               target="_blank"
               rel="noopener noreferrer"
               download={displayDocName}
@@ -1639,6 +2025,233 @@ const Timeline = ({ el }) => {
   );
 };
 
+const formatCallDurationText = (secs) => {
+  const total = Math.max(0, Number(secs) || 0);
+  if (total <= 0) return "";
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}:${String(remMins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+};
+
+const CallMsg = ({ el }) => {
+  const theme = useTheme();
+  const dispatch = useDispatch();
+  const { current_conversation, conversations } = useSelector(
+    (state) => state.conversation.direct_chat
+  );
+  const { room_id } = useSelector((state) => state.app);
+  const authUserId = useSelector((state) => state.auth?.user_id);
+  const myId = (
+    authUserId ||
+    (typeof window !== "undefined" ? window.localStorage.getItem("user_id") : "") ||
+    ""
+  ).toString();
+
+  const rawText = (el.message || el.text || "").toString();
+  const lowerText = rawText.toLowerCase();
+  const isVideo =
+    el.callType === "video" || lowerText.includes("video");
+  const fromId = (el.from?._id || el.from || "").toString();
+  const isIncoming =
+    typeof el.incoming === "boolean"
+      ? el.incoming
+      : Boolean(fromId && myId && fromId !== myId);
+  const verdict = (el.callVerdict || "").toLowerCase();
+  const isBusy = verdict === "busy" || lowerText.includes("busy");
+  const isMissed =
+    verdict === "missed" ||
+    isBusy ||
+    lowerText.includes("missed");
+  const isDeclined =
+    verdict === "denied" || lowerText.includes("declined");
+  const durationSec = Number(el.duration) || 0;
+  const durationLabel = formatCallDurationText(durationSec);
+  const timeStr = fMessageTime(el.created_at || el.time);
+
+  const isNegative = isMissed || isDeclined;
+  const accentColor = isNegative ? "#EF4444" : "#00A884";
+
+  let title = "";
+  if (isBusy) {
+    title = isIncoming
+      ? `Missed ${isVideo ? "video" : "voice"} call`
+      : `${isVideo ? "Video" : "Voice"} call (Busy)`;
+  } else if (isMissed) {
+    title = isIncoming
+      ? `Missed ${isVideo ? "video" : "voice"} call`
+      : `${isVideo ? "Video" : "Voice"} call (No answer)`;
+  } else if (isDeclined) {
+    title = isIncoming
+      ? `Declined ${isVideo ? "video" : "voice"} call`
+      : `${isVideo ? "Video" : "Voice"} call declined`;
+  } else {
+    title = `${isIncoming ? "Incoming" : "Outgoing"} ${
+      isVideo ? "video" : "voice"
+    } call`;
+  }
+
+  let subtitle = "";
+  if (durationLabel) {
+    subtitle = `Duration ${durationLabel}`;
+  } else if (isBusy) {
+    subtitle = isIncoming ? "Tap to call back" : "User busy";
+  } else if (isMissed) {
+    subtitle = isIncoming ? "Tap to call back" : "Not answered";
+  } else if (isDeclined) {
+    subtitle = "Call declined";
+  } else {
+    subtitle = "Connected";
+  }
+
+  const resolvePartnerId = () => {
+    if (current_conversation?.user_id) return current_conversation.user_id;
+    const conv = (conversations || []).find(
+      (c) => c?.id?.toString() === room_id?.toString()
+    );
+    if (conv?.user_id) return conv.user_id;
+    const msgPartner = isIncoming ? el.from : el.to;
+    if (msgPartner && msgPartner.toString() !== myId) return msgPartner.toString();
+    return null;
+  };
+
+  const handleCallBack = (e) => {
+    e.stopPropagation();
+    const targetId = resolvePartnerId();
+    if (!targetId) return;
+    if (isVideo) {
+      dispatch(StartVideoCall(targetId));
+    } else {
+      dispatch(StartAudioCall(targetId));
+    }
+  };
+
+  const isLight = theme.palette.mode === "light";
+
+  return (
+    <Stack
+      direction="row"
+      justifyContent="center"
+      sx={{ width: "100%", my: 0.75 }}
+    >
+      <Box
+        onClick={handleCallBack}
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          gap: 1.5,
+          px: 1.75,
+          py: 1,
+          minWidth: { xs: 235, sm: 270 },
+          maxWidth: { xs: "90%", sm: 340 },
+          borderRadius: 2.5,
+          cursor: "pointer",
+          bgcolor: isLight
+            ? "#ffffff"
+            : alpha(theme.palette.background.paper, 0.96),
+          border: `1px solid ${
+            isNegative
+              ? alpha("#EF4444", 0.3)
+              : alpha("#00A884", 0.28)
+          }`,
+          boxShadow: isLight
+            ? "0 2px 8px rgba(11,20,26,0.08)"
+            : "0 2px 10px rgba(0,0,0,0.35)",
+          transition: "transform 0.15s ease, box-shadow 0.15s ease",
+          "&:hover": {
+            transform: "translateY(-1px)",
+            boxShadow: isLight
+              ? "0 4px 12px rgba(11,20,26,0.12)"
+              : "0 4px 14px rgba(0,0,0,0.45)",
+          },
+        }}
+      >
+        {/* Call Type Icon Circle */}
+        <Box
+          sx={{
+            width: 38,
+            height: 38,
+            borderRadius: "50%",
+            flexShrink: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            bgcolor: alpha(accentColor, 0.14),
+            color: accentColor,
+          }}
+        >
+          {isVideo ? (
+            <VideoCamera size={20} weight="fill" />
+          ) : isNegative ? (
+            <PhoneSlash size={20} weight="fill" />
+          ) : (
+            <Phone size={20} weight="fill" />
+          )}
+        </Box>
+
+        {/* Call Details */}
+        <Stack spacing={0.2} sx={{ flex: 1, minWidth: 0 }}>
+          <Typography
+            variant="subtitle2"
+            noWrap
+            sx={{
+              fontSize: "0.82rem",
+              fontWeight: 700,
+              color: isNegative && isIncoming ? "#EF4444" : "text.primary",
+              lineHeight: 1.25,
+            }}
+          >
+            {title}
+          </Typography>
+          <Stack direction="row" alignItems="center" spacing={0.6}>
+            {isIncoming ? (
+              <ArrowDownLeft size={13} weight="bold" color={accentColor} />
+            ) : (
+              <ArrowUpRight size={13} weight="bold" color={accentColor} />
+            )}
+            <Typography
+              variant="caption"
+              noWrap
+              sx={{
+                fontSize: "0.72rem",
+                color: "text.secondary",
+                fontWeight: 500,
+              }}
+            >
+              {subtitle}
+              {timeStr ? ` • ${timeStr}` : ""}
+            </Typography>
+          </Stack>
+        </Stack>
+
+        {/* Quick Call Back Action */}
+        <IconButton
+          size="small"
+          onClick={handleCallBack}
+          title={isVideo ? "Video call back" : "Voice call back"}
+          sx={{
+            bgcolor: alpha(theme.palette.primary.main, 0.1),
+            color: theme.palette.primary.main,
+            "&:hover": {
+              bgcolor: alpha(theme.palette.primary.main, 0.2),
+            },
+          }}
+        >
+          {isVideo ? (
+            <VideoCamera size={17} weight="bold" />
+          ) : (
+            <Phone size={17} weight="bold" />
+          )}
+        </IconButton>
+      </Box>
+    </Stack>
+  );
+};
+
 /* =========================
    EXPORTS
 ========================= */
@@ -1652,4 +2265,5 @@ export {
   DocMsg,
   VideoMsg,
   VoiceMsg,
+  CallMsg,
 };

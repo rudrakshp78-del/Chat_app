@@ -95,8 +95,15 @@ export default function PullToRefresh({ children, onRefresh }) {
     const deltaY = touch.clientY - touchStartY.current;
     const deltaX = touch.clientX - touchStartX.current;
 
+    if (typeof window !== "undefined" && window.__swipeTabDragging) {
+      canPull.current = false;
+      isPulling.current = false;
+      setPullDistance(0);
+      return;
+    }
+
     // Ignore horizontal swipes (tabs, drawers, swipe actions)
-    if (Math.abs(deltaX) > Math.abs(deltaY) && !isPulling.current) {
+    if (!isPulling.current && Math.abs(deltaX) > 6 && Math.abs(deltaX) >= Math.abs(deltaY)) {
       canPull.current = false;
       return;
     }
@@ -105,6 +112,10 @@ export default function PullToRefresh({ children, onRefresh }) {
     if (!isScrollAtTop(e.target, containerRef.current)) {
       canPull.current = false;
       setPullDistance(0);
+      return;
+    }
+
+    if (!isPulling.current && (deltaY <= 14 || deltaY <= Math.abs(deltaX) * 1.5)) {
       return;
     }
 
@@ -145,10 +156,10 @@ export default function PullToRefresh({ children, onRefresh }) {
     }
   };
 
-  // Pointer Events (mouse on desktop browser)
+  // Pointer Events (mouse only — touch devices are handled by touch listeners above)
   const handlePointerDown = (e) => {
-    if (isRefreshing) return;
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (isRefreshing || e.pointerType !== "mouse") return;
+    if (e.button !== 0) return;
 
     touchStartY.current = e.clientY;
     touchStartX.current = e.clientX;
@@ -159,13 +170,20 @@ export default function PullToRefresh({ children, onRefresh }) {
   };
 
   const handlePointerMove = (e) => {
-    if (isRefreshing || !canPull.current) return;
-    if (e.pointerType === "mouse" && e.buttons !== 1) return;
+    if (isRefreshing || !canPull.current || e.pointerType !== "mouse") return;
+    if (e.buttons !== 1) return;
 
     const deltaY = e.clientY - touchStartY.current;
     const deltaX = e.clientX - touchStartX.current;
 
-    if (Math.abs(deltaX) > Math.abs(deltaY) && !isPulling.current) {
+    if (typeof window !== "undefined" && window.__swipeTabDragging) {
+      canPull.current = false;
+      isPulling.current = false;
+      setPullDistance(0);
+      return;
+    }
+
+    if (!isPulling.current && Math.abs(deltaX) > 6 && Math.abs(deltaX) >= Math.abs(deltaY)) {
       canPull.current = false;
       return;
     }
@@ -173,6 +191,10 @@ export default function PullToRefresh({ children, onRefresh }) {
     if (!isScrollAtTop(e.target, containerRef.current)) {
       canPull.current = false;
       setPullDistance(0);
+      return;
+    }
+
+    if (!isPulling.current && (deltaY <= 14 || deltaY <= Math.abs(deltaX) * 1.5)) {
       return;
     }
 
@@ -194,7 +216,8 @@ export default function PullToRefresh({ children, onRefresh }) {
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e) => {
+    if (e?.pointerType && e.pointerType !== "mouse") return;
     if (!isPulling.current || isRefreshing) return;
     isPulling.current = false;
 

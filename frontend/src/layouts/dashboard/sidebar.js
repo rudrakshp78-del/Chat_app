@@ -15,26 +15,31 @@ import { Nav_Buttons, Profile_Menu } from "../../data";
 import useSettings from "../../hooks/useSettings";
 import AntSwitch from "../../components/AntSwitch";
 import { useLocation, useNavigate } from "react-router-dom";
-import { useDispatch, useSelector } from "react-redux";
-import { LogoutUser } from "../../redux/slices/auth";
+import { useSelector } from "react-redux";
 import getAvatarUrl, { DEFAULT_USER_AVATAR } from "../../utils/getAvatarUrl";
 import LogoutDialog from "../../components/LogoutDialog";
+import { useSwipeTabs } from "../../contexts/SwipeTabsContext";
+import {
+  getTabIndexFromPath,
+  getTabPathByIndex,
+  isMainTabPathname,
+} from "../../utils/swipeTabsHelpers";
 
 const SideBar = () => {
-  const dispatch = useDispatch();
   const { user } = useSelector((state) => state.app);
   const location = useLocation();
   const navigate = useNavigate();
+  const swipeCtx = useSwipeTabs();
 
-  const getActiveIndex = () => {
-    const current = location.pathname.toLowerCase();
-    if (current.startsWith("/group")) return 1;
-    if (current.startsWith("/call")) return 2;
-    if (current.startsWith("/settings")) return 3;
-    return 0;
-  };
+  const isMainRoute = swipeCtx
+    ? swipeCtx.isMainTabRoute
+    : isMainTabPathname(location.pathname);
 
-  const selected = getActiveIndex();
+  const selected = isMainRoute
+    ? swipeCtx
+      ? swipeCtx.activeTab
+      : getTabIndexFromPath(location.pathname)
+    : -1;
 
   const { onToggleMode } = useSettings();
 
@@ -43,35 +48,24 @@ const SideBar = () => {
 
   const open = Boolean(anchorEl);
 
-  const getPath = (index) => {
-    switch (index) {
-      case 0:
-        return "/app";
-      case 1:
-        return "/Group";
-      case 2:
-        return "/call";
-      case 3:
-        return "/Settings";
-      default:
-        return "/app";
+  const handleSelectNavTab = (index) => {
+    if (swipeCtx?.selectTab) {
+      swipeCtx.selectTab(index);
+      return;
     }
+    navigate(getTabPathByIndex(index));
   };
 
   const getMenuPath = (index) => {
     switch (index) {
       case 0:
         return "/profile";
-
       case 1:
         return "/Settings";
-
       case 2:
-        // TODO => update token & set isAuth = false
         return "/auth/login";
-
       default:
-        break;
+        return "/app";
     }
   };
 
@@ -120,7 +114,7 @@ const SideBar = () => {
           <Stack alignItems="center" spacing={4}>
             {/* LOGO */}
             <Box
-              onClick={() => navigate("/app")}
+              onClick={() => handleSelectNavTab(0)}
               sx={{
                 backgroundColor: theme.palette.primary.main,
                 height: 64,
@@ -166,10 +160,11 @@ const SideBar = () => {
                     sx={{
                       backgroundColor: theme.palette.primary.main,
                       borderRadius: 1.5,
+                      transition: "all 220ms cubic-bezier(0.22, 1, 0.36, 1)",
                     }}
                   >
                     <IconButton
-                      onClick={() => navigate(getPath(el.index))}
+                      onClick={() => handleSelectNavTab(el.index)}
                       sx={{
                         width: "max-content",
                         color: "#ffffff",
@@ -181,13 +176,14 @@ const SideBar = () => {
                 ) : (
                   <IconButton
                     key={el.index}
-                    onClick={() => navigate(getPath(el.index))}
+                    onClick={() => handleSelectNavTab(el.index)}
                     sx={{
                       width: "max-content",
                       color:
                         theme.palette.mode === "light"
                           ? "#000"
                           : theme.palette.text.primary,
+                      transition: "all 220ms cubic-bezier(0.22, 1, 0.36, 1)",
                     }}
                   >
                     {el.icon}
@@ -209,10 +205,11 @@ const SideBar = () => {
                   sx={{
                     backgroundColor: theme.palette.primary.main,
                     borderRadius: 1.5,
+                    transition: "all 220ms cubic-bezier(0.22, 1, 0.36, 1)",
                   }}
                 >
                   <IconButton
-                    onClick={() => navigate(getPath(3))}
+                    onClick={() => handleSelectNavTab(3)}
                     sx={{
                       color: "#fff",
                     }}
@@ -222,9 +219,10 @@ const SideBar = () => {
                 </Box>
               ) : (
                 <IconButton
-                  onClick={() => navigate(getPath(3))}
+                  onClick={() => handleSelectNavTab(3)}
                   sx={{
                     color: theme.palette.text.primary,
+                    transition: "all 220ms cubic-bezier(0.22, 1, 0.36, 1)",
                   }}
                 >
                   <Gear size={24} />
@@ -284,12 +282,21 @@ const SideBar = () => {
                 {Profile_Menu.map((el, idx) => (
                   <MenuItem
                     key={el.title}
-                    sx={idx === 2 ? { color: "error.main", "&:hover": { bgcolor: "error.lighter" } } : {}}
+                    sx={
+                      idx === 2
+                        ? {
+                            color: "error.main",
+                            "&:hover": { bgcolor: "error.lighter" },
+                          }
+                        : {}
+                    }
                     onClick={() => {
                       handleClose();
 
                       if (idx === 2) {
                         setOpenLogout(true);
+                      } else if (idx === 1) {
+                        handleSelectNavTab(3);
                       } else {
                         navigate(getMenuPath(idx));
                       }

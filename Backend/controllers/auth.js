@@ -1,37 +1,447 @@
 const jwt = require("jsonwebtoken");
 const otpGenerator = require("otp-generator");
-const mailService = require("../services/mailer");
 const crypto = require("crypto");
-const bcrypt = require("bcryptjs");
 
-const filterObj = require("../utils/filterObj");
+const mailService = require("../services/mailer");
+const smsService = require("../services/sms");
+const { normalizePhone, isValidPhone } = require("../utils/phone");
+const {
+  signAuthToken,
+  getSafeTokenVersion,
+  isTokenRevokedForUser,
+} = require("../utils/authTokens");
 
 // Model
 const User = require("../models/user");
-const otp = require("../Templates/Mail/otp");
-const resetPassword = require("../Templates/Mail/resetPassword");
-const { promisify } = require("util");
+const otpTemplate = require("../Templates/Mail/otp");
+const resetPasswordTemplate = require("../Templates/Mail/resetPassword");
 const catchAsync = require("../utils/catchAsync");
 
-// this function will return you jwt token
-const signToken = (userId) =>
-  jwt.sign({ userId }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || "90d",
-  });
+const OTP_COOLDOWN_MS = 30 * 1000;
 
-// Register New User
+const isStrongPasswordValue = (password) =>
+  typeof password === "string" &&
+  password.length >= 8 &&
+  /[a-zA-Z]/.test(password) &&
+  /[0-9]/.test(password) &&
+  /[^a-zA-Z0-9]/.test(password);
 
+// Centralized token helper wrapper
+const signToken = (userId, tokenVersion = 0, sessionId = null) =>
+  signAuthToken(userId, tokenVersion, sessionId);
+
+// ==========================================
+// REGISTER NEW USER (Email OR Mobile Number)
+// ==========================================
 exports.register = catchAsync(async (req, res, next) => {
-  const { firstName, lastName, email, password } = req.body;
+  const {
+    firstName,
+    lastName,
+    email,
+    phone,
+    countryCode = "+91",
+    signupChannel,
+    password,
+  } = req.body || {};
 
-  if (!email || typeof email !== "string" || !email.trim()) {
+  const trimmedFirst = typeof firstName === "string" ? firstName.trim().slice(0, 60) : "";
+  const trimmedLast = typeof lastName === "string" ? lastName.trim().slice(0, 60) : "";
+  if (!trimmedFirst || !trimmedLast) {
     return res.status(400).json({
       status: "error",
-      message: "Email address is required",
+      message: "First name and last name are required",
     });
   }
 
-  const cleanEmail = email.trim().toLowerCase();
+  const trimmedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+  const normalizedPhone = typeof phone === "string" ? normalizePhone(phone, countryCode) : "";
+  const channel =
+    signupChannel === "phone" || (!trimmedEmail && normalizedPhone) ? "phone" : "email";
+
+  if (channel === "email") {
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      return res.status(400).json({
+        status: "error",
+        message: "Please provide a valid email address",
+      });
+    }
+  } else if (!normalizedPhone || !isValidPhone(normalizedPhone)) {
+    return res.status(400).json({
+      status: "error",
+      message: "Please provide a valid mobile number",
+    });
+  }
+
+  if (!isStrongPasswordValue(password)) {
+    return res.status(400).json({
+      status: "error",
+      message:
+        "Password must be strong: at least 8 characters with letters, numbers, and special characters (!@#$%...).",
+    });
+  }
+
+  const lookupQuery = channel === "phone" ? { phone: normalizedPhone } : { email: trimmedEmail };
+  const existing_user = await User.findOne(lookupQuery).select("+otp_expiry_time");
+
+  if (existing_user && existing_user.verified) {
+    return res.status(400).json({
+      status: "error",
+      message:
+        channel === "phone"
+          ? "Mobile number already registered. Please log in."
+          : "Email already registered. Please log in.",
+    });
+  }
+
+  // Prevent rapid overwrite of an active unverified account's profile/password
+  if (existing_user) {
+    const expiryMs = existing_user.otp_expiry_time ? new Date(existing_user.otp_expiry_time).getTime() : 0;
+    const isFresh = expiryMs > Date.now() + 9 * 60 * 1000;
+    if (isFresh) {
+      return res.status(429).json({
+        status: "error",
+        message: "An OTP was just sent for this account. Please wait a moment and try again.",
+      });
+    }
+    existing_user.firstName = trimmedFirst;
+    existing_user.lastName = trimmedLast;
+    existing_user.password = password;
+    existing_user.signupChannel = channel;
+    if (channel === "email") existing_user.email = trimmedEmail;
+    else existing_user.phone = normalizedPhone;
+    await existing_user.save();
+
+    req.userId = existing_user._id;
+    req.otpChannel = channel;
+    return next();
+  }
+
+  const new_user = await User.create({
+    firstName: trimmedFirst,
+    lastName: trimmedLast,
+    password,
+    signupChannel: channel,
+    ...(channel === "email" ? { email: trimmedEmail } : { phone: normalizedPhone }),
+  });
+  req.userId = new_user._id;
+  req.otpChannel = channel;
+  return next();
+});
+
+// ==========================================
+// SEND OTP (Email OR SMS)
+// ==========================================
+exports.sendOTP = catchAsync(async (req, res) => {
+  let { userId, otpChannel } = req;
+
+  if (!userId) {
+    const reqEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const rawPhone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
+    const reqPhone = rawPhone ? normalizePhone(rawPhone, req.body?.countryCode) : "";
+    if (rawPhone && (!reqPhone || !isValidPhone(reqPhone))) {
+      return res.status(400).json({ status: "error", message: "Invalid mobile number." });
+    }
+    const lookup = reqPhone ? { phone: reqPhone } : reqEmail ? { email: reqEmail } : null;
+    if (!lookup) {
+      return res.status(400).json({
+        status: "error",
+        message: "Please provide an email address or mobile number.",
+      });
+    }
+    const found = await User.findOne(lookup).select("+otp_expiry_time verified");
+    if (!found || found.verified) {
+      // Generic response prevents account enumeration and protects verified users from SMS/email bombing
+      return res.status(200).json({
+        status: "success",
+        message: "If an unverified account matches, a verification code has been sent.",
+      });
+    }
+    userId = found._id;
+    otpChannel = reqPhone ? "phone" : "email";
+  }
+
+  const user = await User.findById(userId).select("+otp_expiry_time +otp_attempts");
+  if (!user || user.verified) {
+    return res.status(200).json({
+      status: "success",
+      message: "If an unverified account matches, a verification code has been sent.",
+    });
+  }
+
+  // Cooldown check (30s)
+  if (user.otp_expiry_time) {
+    const issuedAtMs = new Date(user.otp_expiry_time).getTime() - 10 * 60 * 1000;
+    if (Date.now() - issuedAtMs < OTP_COOLDOWN_MS && !req.otpChannel) {
+      return res.status(429).json({
+        status: "error",
+        message: "Please wait 30 seconds before requesting another OTP.",
+      });
+    }
+  }
+
+  const channel =
+    otpChannel ||
+    (user.signupChannel === "phone" || (!user.email && user.phone) ? "phone" : "email");
+
+  const new_otp = otpGenerator.generate(6, {
+    upperCaseAlphabets: false,
+    specialChars: false,
+    lowerCaseAlphabets: false,
+  });
+
+  user.otp = new_otp;
+  user.otp_expiry_time = new Date(Date.now() + 10 * 60 * 1000);
+  user.otp_attempts = 0;
+  await user.save();
+
+  let emailSent = false;
+  let smsSent = false;
+  const isDev = process.env.NODE_ENV === "development";
+
+  if (channel === "phone") {
+    try {
+      await smsService.sendOtpSMS({
+        to: user.phone,
+        otp: new_otp,
+        firstName: user.firstName || "there",
+      });
+      smsSent = true;
+    } catch (err) {
+      console.error("Failed to send OTP SMS:", err?.message || err);
+    }
+  } else {
+    try {
+      await mailService.sendEmail({
+        from:
+          process.env.MAIL_FROM ||
+          process.env.GMAIL_USER ||
+          process.env.SENDGRID_FROM_EMAIL ||
+          "support@trackon.app",
+        to: user.email,
+        subject: "Verification OTP",
+        html: otpTemplate(user.firstName, new_otp),
+      });
+      emailSent = true;
+    } catch (err) {
+      console.error("Failed to send OTP email:", err?.message || err);
+    }
+  }
+
+  const message =
+    channel === "phone"
+      ? smsSent
+        ? "OTP sent to your mobile number via SMS!"
+        : isDev
+        ? "Account registered! SMS gateway not configured — check dev OTP."
+        : "Account registered! SMS delivery is currently unavailable. Please configure an SMS provider or use Email."
+      : emailSent
+      ? "OTP sent successfully to your email!"
+      : "Account registered! Verification email could not be delivered right now.";
+
+  return res.status(200).json({
+    status: "success",
+    message,
+    channel,
+    target: channel === "phone" ? user.phone : user.email,
+    emailSent,
+    smsSent,
+    ...(isDev ? { dev_otp: new_otp } : {}),
+  });
+});
+
+// ==========================================
+// RESEND OTP (with cooldown & enumeration guard)
+// ==========================================
+exports.resendOTP = catchAsync(async (req, res) => {
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const rawPhone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
+  const normalizedPhone = rawPhone ? normalizePhone(rawPhone, req.body?.countryCode || "+91") : "";
+  const isPhone = req.body?.channel === "phone" || (!email && Boolean(normalizedPhone));
+
+  if (isPhone ? !normalizedPhone || !isValidPhone(normalizedPhone) : !email) {
+    return res.status(400).json({
+      status: "error",
+      message: isPhone ? "Please provide a valid mobile number" : "Please provide an email address",
+    });
+  }
+
+  const query = isPhone ? { phone: normalizedPhone } : { email };
+  const user = await User.findOne(query).select("+otp +otp_expiry_time +otp_attempts");
+
+  if (!user || user.verified) {
+    return res.status(200).json({
+      status: "success",
+      channel: isPhone ? "phone" : "email",
+      message: "If an unverified account matches, a new OTP has been sent.",
+    });
+  }
+
+  if (user.otp_expiry_time) {
+    const issuedAtMs = new Date(user.otp_expiry_time).getTime() - 10 * 60 * 1000;
+    if (Date.now() - issuedAtMs < OTP_COOLDOWN_MS) {
+      return res.status(429).json({
+        status: "error",
+        message: "Please wait 30 seconds before requesting another OTP.",
+      });
+    }
+  }
+
+  const new_otp = otpGenerator.generate(6, {
+    upperCaseAlphabets: false,
+    specialChars: false,
+    lowerCaseAlphabets: false,
+  });
+
+  user.otp = new_otp;
+  user.otp_expiry_time = new Date(Date.now() + 10 * 60 * 1000);
+  user.otp_attempts = 0;
+  await user.save();
+
+  let emailSent = false;
+  let smsSent = false;
+
+  if (isPhone) {
+    try {
+      await smsService.sendOtpSMS({
+        to: user.phone,
+        otp: new_otp,
+        firstName: user.firstName || "there",
+      });
+      smsSent = true;
+    } catch (err) {
+      console.error("Failed to resend OTP SMS:", err?.message || err);
+    }
+  } else {
+    try {
+      await mailService.sendEmail({
+        from:
+          process.env.MAIL_FROM ||
+          process.env.GMAIL_USER ||
+          process.env.SENDGRID_FROM_EMAIL ||
+          "support@trackon.app",
+        to: user.email,
+        subject: "Verification OTP",
+        html: otpTemplate(user.firstName, new_otp),
+      });
+      emailSent = true;
+    } catch (err) {
+      console.error("Failed to resend OTP email:", err?.message || err);
+    }
+  }
+
+  return res.status(200).json({
+    status: "success",
+    channel: isPhone ? "phone" : "email",
+    emailSent,
+    smsSent,
+    message: isPhone
+      ? smsSent
+        ? "New OTP sent to your mobile number via SMS!"
+        : "SMS delivery is currently unavailable."
+      : "New OTP sent successfully to your email!",
+    ...(process.env.NODE_ENV === "development" ? { dev_otp: new_otp } : {}),
+  });
+});
+
+// ==========================================
+// VERIFY OTP (Atomic attempt counter)
+// ==========================================
+exports.verifyOTP = catchAsync(async (req, res) => {
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const rawPhone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
+  const normalizedPhone = rawPhone ? normalizePhone(rawPhone, req.body?.countryCode || "+91") : "";
+  const isPhone = req.body?.channel === "phone" || (!email && Boolean(normalizedPhone));
+
+  const otpCode = Array.isArray(req.body?.otp)
+    ? req.body.otp.join("").replace(/\D/g, "")
+    : String(req.body?.otp || "").replace(/\D/g, "");
+
+  if ((!isPhone && !email) || (isPhone && !normalizedPhone) || otpCode.length !== 6) {
+    return res.status(400).json({
+      status: "error",
+      message: isPhone
+        ? "Please provide a valid mobile number and 6-digit OTP"
+        : "Please provide a valid email and 6-digit OTP",
+    });
+  }
+
+  const query = isPhone ? { phone: normalizedPhone } : { email };
+  const user = await User.findOne(query).select(
+    "+otp +otp_expiry_time +otp_attempts +security.tokenVersion"
+  );
+
+  if (!user || user.verified || !user.otp || !user.otp_expiry_time) {
+    return res.status(400).json({
+      status: "error",
+      message: "Invalid or expired verification code.",
+    });
+  }
+
+  if (user.otp_expiry_time <= new Date()) {
+    return res.status(400).json({
+      status: "error",
+      message: "OTP expired. Please request a new OTP.",
+    });
+  }
+
+  // Atomic check-and-increment to prevent concurrent brute-force race conditions
+  const lockedCheck = await User.findOneAndUpdate(
+    { _id: user._id, otp_attempts: { $lt: 5 } },
+    { $inc: { otp_attempts: 1 } },
+    { new: true }
+  ).select("+otp_attempts");
+
+  if (!lockedCheck) {
+    await User.updateOne(
+      { _id: user._id },
+      { $unset: { otp: 1, otp_expiry_time: 1 }, $set: { otp_attempts: 0 } }
+    );
+    return res.status(429).json({
+      status: "error",
+      message: "Too many failed attempts. Please request a new OTP.",
+    });
+  }
+
+  const isCorrect = await user.correctOTP(otpCode, user.otp);
+  if (!isCorrect) {
+    const remaining = Math.max(0, 5 - (lockedCheck.otp_attempts || 5));
+    if (remaining === 0) {
+      await User.updateOne(
+        { _id: user._id },
+        { $unset: { otp: 1, otp_expiry_time: 1 }, $set: { otp_attempts: 0 } }
+      );
+      return res.status(400).json({
+        status: "error",
+        message: "Too many failed attempts. This OTP has been invalidated.",
+      });
+    }
+    return res.status(400).json({
+      status: "error",
+      message: `OTP is incorrect (${remaining} attempt(s) remaining)`,
+    });
+  }
+
+  user.verified = true;
+  user.otp = undefined;
+  user.otp_expiry_time = undefined;
+  user.otp_attempts = 0;
+  await user.save({ validateBeforeSave: false });
+
+  const token = signToken(user._id, getSafeTokenVersion(user));
+
+  return res.status(200).json({
+    status: "success",
+    message: "OTP verified successfully!",
+    token,
+    user_id: user._id,
+  });
+});
+
+// ==========================================
+// LOGIN (Email OR Mobile Number + Password; requires verified account)
+// ==========================================
+exports.login = catchAsync(async (req, res) => {
+  const { email, phone, countryCode = "+91", identifier, password } = req.body || {};
 
   if (!password || typeof password !== "string") {
     return res.status(400).json({
@@ -40,340 +450,47 @@ exports.register = catchAsync(async (req, res, next) => {
     });
   }
 
-  // Strong password check: min 8 characters, letters, numbers, and special characters
-  const isStrongPassword =
-    password.length >= 8 &&
-    /[a-zA-Z]/.test(password) &&
-    /[0-9]/.test(password) &&
-    /[^a-zA-Z0-9]/.test(password);
-
-  if (!isStrongPassword) {
+  const rawId = String(phone || email || identifier || "").trim();
+  if (!rawId) {
     return res.status(400).json({
       status: "error",
-      message:
-        "Password must be strong. It must be at least 8 characters long and include numbers, letters, and special characters (!@#$%...).",
+      message: "Email address or mobile number is required",
     });
   }
 
-  const filteredBody = filterObj(
-    req.body,
-    "firstName",
-    "lastName",
-    "email",
-    "password",
-  );
-
-  // check if a verified user with given email exists
-
-  filteredBody.email = cleanEmail;
-  const existing_user = await User.findOne({ email: cleanEmail });
-
-  if (existing_user && existing_user.verified) {
-    // user with this email already exists, Please login
+  const isEmailInput = rawId.includes("@");
+  const normalizedPhone = isEmailInput ? "" : normalizePhone(rawId, countryCode);
+  if (!isEmailInput && (!normalizedPhone || !isValidPhone(normalizedPhone))) {
     return res.status(400).json({
       status: "error",
-      message: "Email already in use, Please login.",
+      message: "Please enter a valid email address or mobile number",
     });
-  } else if (existing_user) {
-    // User exists but is not verified.
-    // Use save() so password gets hashed by pre("save").
-
-    existing_user.firstName = filteredBody.firstName;
-    existing_user.lastName = filteredBody.lastName;
-    existing_user.email = cleanEmail;
-    existing_user.password = filteredBody.password;
-
-    await existing_user.save();
-
-    req.userId = existing_user._id;
-    next();
-  } else {
-    // if user is not created before than create a new one
-    const new_user = await User.create(filteredBody);
-
-    // generate an otp and send to email
-    req.userId = new_user._id;
-    next();
   }
-});
 
-exports.sendOTP = catchAsync(async (req, res, next) => {
-  const { userId } = req;
+  const query = isEmailInput ? { email: rawId.toLowerCase() } : { phone: normalizedPhone };
+  const user = await User.findOne(query).select("+password +security.tokenVersion");
 
-  const new_otp = otpGenerator.generate(6, {
-    upperCaseAlphabets: false,
-    specialChars: false,
-    lowerCaseAlphabets: false,
-  });
-
-  const otp_expiry_time = new Date(Date.now() + 10 * 60 * 1000);
-
-  const user = await User.findById(userId);
-
-  if (!user) {
-    return res.status(404).json({
+  if (!user || !user.password || !(await user.correctPassword(password, user.password))) {
+    return res.status(401).json({
       status: "error",
-      message: "User not found",
+      message: isEmailInput
+        ? "Email or password is incorrect"
+        : "Mobile number or password is incorrect",
     });
   }
 
-  // Mongoose pre-save middleware will hash this OTP
-  user.otp = new_otp;
-  user.otp_expiry_time = otp_expiry_time;
-
-  await user.save();
-
-  console.log("==============================");
-  if (process.env.NODE_ENV !== "production") console.log("OTP (dev only):", new_otp);
-  console.log("OTP recipient:", user.email);
-  console.log("OTP expiry:", user.otp_expiry_time);
-  console.log("OTP expiry date:", new Date(user.otp_expiry_time));
-  console.log("Current date:", new Date());
-  console.log("==============================");
-
-  let emailSent = false;
-  try {
-    await mailService.sendEmail({
-      from:
-        process.env.MAIL_FROM ||
-        process.env.GMAIL_USER ||
-        process.env.SENDGRID_FROM_EMAIL ||
-        "support@trackon.app",
-      to: user.email,
-      subject: "Verification OTP",
-      html: otp(user.firstName, new_otp),
-    });
-    emailSent = true;
-  } catch (err) {
-    console.error("Failed to send OTP email:", err?.message || err);
-  }
-
-  res.status(200).json({
-    status: "success",
-    message: emailSent
-      ? "OTP Sent Successfully!"
-      : "Account registered! Verification code sent.",
-    emailSent,
-    ...(!emailSent || process.env.NODE_ENV !== "production"
-      ? { otp: new_otp, dev_otp: new_otp }
-      : {}),
-  });
-});
-
-exports.resendOTP = catchAsync(async (req, res, next) => {
-  const email = req.body.email?.trim().toLowerCase();
-
-  if (!email) {
-    return res.status(400).json({
+  if (!user.verified) {
+    return res.status(403).json({
       status: "error",
-      message: "Please provide an email address",
+      message: "Please verify your account using the OTP sent to your email or mobile number first.",
+      requiresVerification: true,
+      channel: user.signupChannel || (user.phone && !user.email ? "phone" : "email"),
     });
   }
 
-  const user = await User.findOne({ email }).select("+otp +otp_expiry_time +otp_attempts");
-
-  if (!user) {
-    return res.status(404).json({
-      status: "error",
-      message: "User not found with this email",
-    });
-  }
-
-  if (user.verified) {
-    return res.status(400).json({
-      status: "error",
-      message: "Email is already verified. Please log in.",
-    });
-  }
-
-  const new_otp = otpGenerator.generate(6, {
-    upperCaseAlphabets: false,
-    specialChars: false,
-    lowerCaseAlphabets: false,
-  });
-
-  const otp_expiry_time = new Date(Date.now() + 10 * 60 * 1000);
-
-  user.otp = new_otp;
-  user.otp_expiry_time = otp_expiry_time;
-
-  await user.save();
-
-  try {
-    await mailService.sendEmail({
-      from:
-        process.env.MAIL_FROM ||
-        process.env.GMAIL_USER ||
-        process.env.SENDGRID_FROM_EMAIL ||
-        "support@trackon.app",
-      to: user.email,
-      subject: "Verification OTP",
-      html: otp(user.firstName, new_otp),
-    });
-  } catch (err) {
-    console.error("Failed to send OTP email:", err?.message || err);
-  }
+  const token = signToken(user._id, getSafeTokenVersion(user));
 
   return res.status(200).json({
-    status: "success",
-    message: "New OTP sent successfully!",
-  });
-});
-
-exports.verifyOTP = catchAsync(async (req, res, next) => {
-  const email = req.body.email?.trim().toLowerCase();
-
-  let otp;
-
-  if (Array.isArray(req.body.otp)) {
-    otp = req.body.otp.join("");
-  } else {
-    otp = String(req.body.otp || "").replace(/\D/g, "");
-  }
-
-  console.log("========== VERIFY OTP ==========");
-  console.log("Email:", email);
-  console.log("OTP:", otp);
-  console.log("Current time:", new Date());
-
-  if (!email || !otp) {
-    return res.status(400).json({
-      status: "error",
-      message: "Please provide both email and OTP",
-    });
-  }
-
-  const user = await User.findOne({ email }).select("+otp +otp_expiry_time +otp_attempts");
-
-  if (!user) {
-    console.log("âŒ User not found");
-
-    return res.status(400).json({
-      status: "error",
-      message: "Email is invalid",
-    });
-  }
-
-  console.log("âœ… User found");
-  console.log("OTP exists:", !!user.otp);
-  console.log("OTP expiry:", user.otp_expiry_time);
-  console.log(
-    "OTP expiry date:",
-    user.otp_expiry_time ? new Date(user.otp_expiry_time) : "MISSING",
-  );
-
-  if (!user.otp || !user.otp_expiry_time) {
-    return res.status(400).json({
-      status: "error",
-      message: "OTP not found. Please request a new OTP.",
-    });
-  }
-
-  if (user.otp_expiry_time <= new Date()) {
-    console.log("âŒ OTP expired");
-
-    return res.status(400).json({
-      status: "error",
-      message: "OTP expired. Please request a new OTP.",
-    });
-  }
-
-  if (user.verified) {
-    return res.status(400).json({
-      status: "error",
-      message: "Email is already verified",
-    });
-  }
-
-  console.log("OTP received from frontend:", otp);
-  console.log("OTP length:", otp.length);
-  console.log("Hashed OTP exists:", !!user.otp);
-  console.log("OTP correct:", await user.correctOTP(otp, user.otp));
-
-  const isCorrect = await user.correctOTP(otp, user.otp);
-
-  console.log("FINAL OTP CHECK:", {
-    receivedOtp: otp,
-    length: otp.length,
-    correct: isCorrect,
-  });
-
-  console.log("OTP correct:", isCorrect);
-
-  if (!isCorrect) {
-    user.otp_attempts = (user.otp_attempts || 0) + 1;
-    if (user.otp_attempts >= 5) {
-      user.otp = undefined;
-      user.otp_expiry_time = undefined;
-      user.otp_attempts = 0;
-      await user.save({ validateBeforeSave: false });
-      return res.status(400).json({
-        status: "error",
-        message: "Too many failed attempts. This OTP has been invalidated. Please request a new OTP.",
-      });
-    }
-    await user.save({ validateBeforeSave: false });
-    return res.status(400).json({
-      status: "error",
-      message: `OTP is incorrect (${5 - user.otp_attempts} attempt(s) remaining)`,
-    });
-  }
-
-  user.verified = true;
-  user.otp = undefined;
-  user.otp_expiry_time = undefined;
-  user.otp_attempts = 0;
-
-  await user.save({ validateBeforeSave: false });
-
-  const token = signToken(user._id);
-
-  return res.status(200).json({
-    status: "success",
-    message: "OTP verified Successfully!",
-    token,
-    user_id: user._id,
-  });
-});
-
-// User Login
-exports.login = catchAsync(async (req, res, next) => {
-  const { email, password } = req.body;
-
-  // console.log(email, password);
-
-  if (!email || !password) {
-    res.status(400).json({
-      status: "error",
-      message: "Both email and password are required",
-    });
-    return;
-  }
-
-  const cleanEmail = (email || "").trim().toLowerCase();
-  const user = await User.findOne({ email: cleanEmail }).select("+password");
-
-  if (!user || !user.password) {
-    res.status(400).json({
-      status: "error",
-      message: "Incorrect password",
-    });
-
-    return;
-  }
-
-  if (!user || !(await user.correctPassword(password, user.password))) {
-    res.status(400).json({
-      status: "error",
-      message: "Email or password is incorrect",
-    });
-
-    return;
-  }
-
-  const token = signToken(user._id);
-
-  res.status(200).json({
     status: "success",
     message: "Logged in successfully!",
     token,
@@ -381,77 +498,97 @@ exports.login = catchAsync(async (req, res, next) => {
   });
 });
 
-// Social Login (Google, GitHub, Twitter)
-exports.socialLogin = catchAsync(async (req, res, next) => {
-  const { email, firstName, lastName, avatar, provider } = req.body;
-
-  if (!email) {
-    return res.status(400).json({
-      status: "error",
-      message: "Email is required for social login",
-    });
+// ==========================================
+// LOGOUT (Invalidates active session if sid present)
+// ==========================================
+exports.logout = catchAsync(async (req, res) => {
+  if (req.user && req.sessionId && Array.isArray(req.user.activeSessions)) {
+    await User.updateOne(
+      { _id: req.user._id, "activeSessions.sessionId": req.sessionId },
+      { $set: { "activeSessions.$.revoked": true } }
+    );
   }
-
-  const normalizedEmail = email.trim().toLowerCase();
-  let user = await User.findOne({ email: normalizedEmail }).select("+password");
-
-  if (!user) {
-    const randomPassword = crypto.randomBytes(16).toString("hex");
-    user = await User.create({
-      firstName: firstName || normalizedEmail.split("@")[0] || "User",
-      lastName: lastName || provider || "User",
-      email: normalizedEmail,
-      password: randomPassword,
-      avatar: avatar || "",
-      verified: true,
-      provider: provider || "Social",
-    });
-  } else {
-    // SECURITY: Prevent unauthorized social takeover of password-protected accounts
-    if (user.provider === "local" || (!user.provider && user.password)) {
-      return res.status(400).json({
-        status: "error",
-        message: "This email is already registered with a password. Please sign in using your email and password.",
-      });
-    }
-    if (user.provider && provider && user.provider.toLowerCase() !== provider.toLowerCase()) {
-      return res.status(400).json({
-        status: "error",
-        message: `This account was registered with ${user.provider}. Please sign in using ${user.provider}.`,
-      });
-    }
-
-    let updated = false;
-    if (!user.verified) {
-      user.verified = true;
-      updated = true;
-    }
-    if (avatar && !user.avatar) {
-      user.avatar = avatar;
-      updated = true;
-    }
-    if (updated) {
-      await user.save({ validateBeforeSave: false });
-    }
-  }
-
-  const token = signToken(user._id);
-
   return res.status(200).json({
     status: "success",
-    message: `Logged in with ${provider || "Social Account"} successfully!`,
+    message: "Logged out successfully",
+  });
+});
+
+// ==========================================
+// SOCIAL LOGIN (STRICTLY VERIFIED OAuth ID Token ONLY)
+// ==========================================
+exports.socialLogin = catchAsync(async (req, res) => {
+  const { idToken, provider = "Google" } = req.body || {};
+
+  if (provider !== "Google" || !idToken || typeof idToken !== "string") {
+    return res.status(403).json({
+      status: "error",
+      message:
+        "Social sign-in requires a verified Google ID token. Please sign in with your email/mobile and password.",
+    });
+  }
+
+  const expectedClientId = (process.env.GOOGLE_CLIENT_ID || "").trim();
+  if (!expectedClientId) {
+    return res.status(503).json({
+      status: "error",
+      message: "Google Sign-In is not configured on the server yet.",
+    });
+  }
+
+  // Verify ID token directly with Google's tokeninfo endpoint
+  const resp = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+  );
+  if (!resp.ok) {
+    return res.status(401).json({
+      status: "error",
+      message: "Invalid or expired Google sign-in token.",
+    });
+  }
+  const info = await resp.json();
+  if (info.aud !== expectedClientId || info.email_verified !== "true" || !info.email) {
+    return res.status(401).json({
+      status: "error",
+      message: "Google token audience or email verification check failed.",
+    });
+  }
+
+  const normalizedEmail = String(info.email).trim().toLowerCase();
+  let user = await User.findOne({ email: normalizedEmail }).select("+security.tokenVersion");
+
+  if (!user) {
+    user = await User.create({
+      firstName: String(info.given_name || normalizedEmail.split("@")[0] || "User").slice(0, 60),
+      lastName: String(info.family_name || "Google").slice(0, 60),
+      email: normalizedEmail,
+      password: crypto.randomBytes(24).toString("hex"),
+      avatar: typeof info.picture === "string" ? info.picture : "",
+      verified: true,
+      provider: "Google",
+    });
+  } else if (user.provider !== "Google") {
+    return res.status(400).json({
+      status: "error",
+      message: "This email is already registered with another sign-in method.",
+    });
+  }
+
+  const token = signToken(user._id, getSafeTokenVersion(user));
+  return res.status(200).json({
+    status: "success",
+    message: "Logged in with Google successfully!",
     token,
     user_id: user._id,
   });
 });
 
+// ==========================================
+// PROTECT MIDDLEWARE (Strict JWT Expiry + Revocation Check)
+// ==========================================
 exports.protect = catchAsync(async (req, res, next) => {
-  // 1) Getting token and check if it's there
   let token;
-  if (
-    req.headers.authorization &&
-    req.headers.authorization.startsWith("Bearer")
-  ) {
+  if (req.headers.authorization && req.headers.authorization.startsWith("Bearer")) {
     token = req.headers.authorization.split(" ")[1];
   } else if (req.cookies?.jwt) {
     token = req.cookies.jwt;
@@ -464,34 +601,19 @@ exports.protect = catchAsync(async (req, res, next) => {
     });
   }
 
-  // 2) Verification of token (with transparent recovery for authentic expired tokens)
   let decoded;
-  let isExpired = false;
   try {
     decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (err) {
-    if (err.name === "TokenExpiredError") {
-      try {
-        decoded = jwt.verify(token, process.env.JWT_SECRET, {
-          ignoreExpiration: true,
-        });
-        isExpired = true;
-      } catch (innerErr) {
-        return res.status(401).json({
-          status: "error",
-          message: "Invalid token signature. Please log in again.",
-        });
-      }
-    } else {
-      return res.status(401).json({
-        status: "error",
-        message: "Invalid token. Please log in again.",
-      });
-    }
+    return res.status(401).json({
+      status: "error",
+      message: err.name === "TokenExpiredError" ? "jwt expired" : "Invalid token. Please log in again.",
+    });
   }
 
-  // 3) Check if user still exists
-  const this_user = await User.findById(decoded.userId).select("+passwordChangedAt");
+  const this_user = await User.findById(decoded.userId).select(
+    "+passwordChangedAt +security.tokenVersion"
+  );
   if (!this_user) {
     return res.status(401).json({
       status: "error",
@@ -499,7 +621,11 @@ exports.protect = catchAsync(async (req, res, next) => {
     });
   }
 
-  // 4) Check if user changed password after the token was issued
+  const rev = isTokenRevokedForUser(this_user, decoded);
+  if (rev.revoked) {
+    return res.status(401).json({ status: "error", message: rev.reason });
+  }
+
   if (this_user.changedPasswordAfter(decoded.iat)) {
     return res.status(401).json({
       status: "error",
@@ -507,51 +633,68 @@ exports.protect = catchAsync(async (req, res, next) => {
     });
   }
 
-  // 5) Auto-renew token if expired or near expiry (< 7 days remaining)
+  if (!this_user.verified) {
+    return res.status(403).json({
+      status: "error",
+      message: "Account not verified yet.",
+    });
+  }
+
+  // Rolling renewal ONLY while token is still valid and near expiry (< 5 days left)
   const nowInSec = Math.floor(Date.now() / 1000);
-  const secondsRemaining = (decoded.exp || 0) - nowInSec;
-  if (isExpired || secondsRemaining < 7 * 24 * 3600) {
-    const refreshedToken = signToken(this_user._id);
+  if ((decoded.exp || 0) - nowInSec < 5 * 24 * 3600) {
+    const refreshedToken = signToken(
+      this_user._id,
+      getSafeTokenVersion(this_user),
+      decoded.sid || null
+    );
     res.setHeader("x-new-token", refreshedToken);
     res.setHeader("Access-Control-Expose-Headers", "x-new-token");
   }
 
-  // GRANT ACCESS TO PROTECTED ROUTE
   req.user = this_user;
+  req.sessionId = decoded.sid || null;
   next();
 });
 
-exports.refreshToken = catchAsync(async (req, res, next) => {
+// ==========================================
+// REFRESH TOKEN (Checks tokenVersion, sid, passwordChangedAt, 7-day max expired grace)
+// ==========================================
+exports.refreshToken = catchAsync(async (req, res) => {
   let token = req.body?.token;
   if (!token && req.headers.authorization && req.headers.authorization.startsWith("Bearer")) {
     token = req.headers.authorization.split(" ")[1];
   }
-
-  if (!token) {
-    return res.status(400).json({
-      status: "error",
-      message: "Token is required for refresh",
-    });
+  if (!token || typeof token !== "string") {
+    return res.status(400).json({ status: "error", message: "Token is required for refresh" });
   }
 
   let decoded;
   try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET, {
-      ignoreExpiration: true,
-    });
-  } catch (err) {
+    decoded = jwt.verify(token, process.env.JWT_SECRET, { ignoreExpiration: true });
+  } catch {
+    return res.status(401).json({ status: "error", message: "Invalid token signature" });
+  }
+
+  // Reject tokens expired more than 7 days ago
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (decoded.exp && nowSec - decoded.exp > 7 * 24 * 3600) {
     return res.status(401).json({
       status: "error",
-      message: "Invalid token signature",
+      message: "Session expired. Please log in again.",
     });
   }
 
-  const user = await User.findById(decoded.userId).select("+passwordChangedAt");
-  if (!user) {
-    return res.status(401).json({
-      status: "error",
-      message: "User no longer exists",
-    });
+  const user = await User.findById(decoded.userId).select(
+    "+passwordChangedAt +security.tokenVersion"
+  );
+  if (!user || !user.verified) {
+    return res.status(401).json({ status: "error", message: "User no longer exists" });
+  }
+
+  const rev = isTokenRevokedForUser(user, decoded);
+  if (rev.revoked) {
+    return res.status(401).json({ status: "error", message: rev.reason });
   }
 
   if (user.changedPasswordAfter(decoded.iat)) {
@@ -561,12 +704,11 @@ exports.refreshToken = catchAsync(async (req, res, next) => {
     });
   }
 
-  const newToken = signToken(user._id);
-
+  const newToken = signToken(user._id, getSafeTokenVersion(user), decoded.sid || null);
   res.setHeader("x-new-token", newToken);
   res.setHeader("Access-Control-Expose-Headers", "x-new-token");
 
-  res.status(200).json({
+  return res.status(200).json({
     status: "success",
     message: "Token refreshed successfully",
     token: newToken,
@@ -574,219 +716,132 @@ exports.refreshToken = catchAsync(async (req, res, next) => {
   });
 });
 
-exports.forgotPassword = catchAsync(async (req, res, next) => {
-  // 1) Validate and normalize email
-  const email = (req.body.email || "").trim().toLowerCase();
+// ==========================================
+// FORGOT PASSWORD (No Origin Poisoning, No Dev Token Leak, No Enumeration)
+// ==========================================
+exports.forgotPassword = catchAsync(async (req, res) => {
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   if (!email) {
-    return res.status(400).json({
-      status: "error",
-      message: "Please enter your email address.",
-    });
+    return res.status(400).json({ status: "error", message: "Please enter your email address." });
   }
 
-  // 2) Get user based on POSTed email (with case-insensitive fallback for legacy records)
+  const genericOk = {
+    status: "success",
+    message: "If an account is registered with that email, a password reset link has been sent.",
+  };
+
   let user = await User.findOne({ email });
   if (!user) {
-    const escapedEmail = email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    user = await User.findOne({ email: new RegExp(`^${escapedEmail}$`, "i") });
-  }
-  if (!user) {
-    return res.status(404).json({
-      status: "error",
-      message: "There is no account registered with that email address.",
-    });
+    return res.status(200).json(genericOk);
   }
 
-  // 3) Generate secure, unique, time-limited password reset token
-  // Store only the SHA-256 hashed token in the database
   const resetToken = user.createPasswordResetToken();
   await user.save({ validateBeforeSave: false });
 
-  // 4) Dynamically resolve valid Trackon app frontend reset URL
   const isProd = process.env.NODE_ENV === "production";
-  const isLocalOrMobileOrigin = (urlStr) =>
-    !urlStr ||
-    urlStr === "null" ||
-    /^(capacitor|ionic|file):\/\//i.test(urlStr) ||
-    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(urlStr);
-
-  let frontendOrigin = (process.env.FRONTEND_URL || "").trim();
-  if (isProd && isLocalOrMobileOrigin(frontendOrigin)) {
-    frontendOrigin = "";
-  }
-
-  if (!frontendOrigin) {
-    const reqOrigin = (req.get("origin") || "").trim();
-    if (reqOrigin && (!isProd || !isLocalOrMobileOrigin(reqOrigin))) {
-      frontendOrigin = reqOrigin;
-    } else if (req.get("referer")) {
-      try {
-        const refOrigin = new URL(req.get("referer")).origin;
-        if (!isProd || !isLocalOrMobileOrigin(refOrigin)) {
-          frontendOrigin = refOrigin;
-        }
-      } catch (e) {}
-    }
-  }
-
-  if (!frontendOrigin) {
-    frontendOrigin = isProd
-      ? "https://trackon.netlify.app"
-      : "http://localhost:3000";
-  }
-  frontendOrigin = frontendOrigin.replace(/\/+$/, "");
+  const configuredOrigin = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+  const frontendOrigin =
+    configuredOrigin || (isProd ? "https://trackon.netlify.app" : "http://localhost:3000");
   const resetURL = `${frontendOrigin}/auth/new-password?token=${resetToken}`;
 
-  console.log("==========================================");
-  console.log("🔑 PASSWORD RESET REQUEST");
-  console.log("Recipient:", user.email);
-  if (!isProd) console.log("Reset URL:", resetURL);
-  console.log("Expires in: 10 minutes");
-  console.log("==========================================");
-
-  // 5) Dispatch professional email with reset link
-  let emailSent = false;
-  let mailResult = null;
-  let mailError = null;
-
   try {
-    const fromAddress =
-      process.env.MAIL_FROM ||
-      process.env.SMTP_FROM ||
-      process.env.BREVO_FROM_EMAIL ||
-      process.env.RESEND_FROM_EMAIL ||
-      process.env.GMAIL_USER ||
-      process.env.EMAIL_USER ||
-      process.env.SENDGRID_FROM_EMAIL ||
-      "Trackon Support <support@trackon.app>";
-
-    mailResult = await mailService.sendEmail({
-      from: fromAddress,
+    await mailService.sendEmail({
+      from:
+        process.env.MAIL_FROM ||
+        process.env.SMTP_FROM ||
+        process.env.BREVO_FROM_EMAIL ||
+        process.env.RESEND_FROM_EMAIL ||
+        process.env.GMAIL_USER ||
+        process.env.SENDGRID_FROM_EMAIL ||
+        "Trackon Support <support@trackon.app>",
       to: user.email,
       subject: "Reset your Trackon password",
-      html: resetPassword(user.firstName || "there", resetURL),
-      text: `Hello ${user.firstName || "there"},\n\nWe received a request to reset your Trackon password. Visit the link below to set a new password:\n\n${resetURL}\n\nThis link is valid for 10 minutes.\n\nIf you did not make this request, you can safely ignore this email.\n\nBest regards,\nTrackon Security Team`,
+      html: resetPasswordTemplate(user.firstName || "there", resetURL),
+      text: `Hello ${user.firstName || "there"},\n\nReset your Trackon password here (valid 10 min):\n\n${resetURL}`,
     });
-    emailSent = true;
+    return res.status(200).json({ ...genericOk, emailSent: true });
   } catch (err) {
-    mailError = err;
-    console.error("❌ Failed to send password reset email:", err?.message || err);
-  }
-
-  // If email was sent or simulated in development
-  if (emailSent) {
-    return res.status(200).json({
-      status: "success",
-      message: "Password reset link sent to your email!",
-      emailSent: true,
-      ...(mailResult?.previewUrl ? { previewUrl: mailResult.previewUrl } : {}),
-      ...(!isProd ? { dev_reset_url: resetURL } : {}),
+    console.error("Failed to send password reset email:", err?.message || err);
+    if (!isProd) {
+      return res.status(200).json({
+        status: "success",
+        message: "Password reset link generated (development mode).",
+        emailSent: false,
+        dev_reset_url: resetURL,
+      });
+    }
+    user.passwordResetToken = undefined;
+    user.passwordResetExpires = undefined;
+    await user.save({ validateBeforeSave: false });
+    return res.status(503).json({
+      status: "error",
+      message: "Unable to send reset email right now. Please try again later.",
     });
   }
-
-  // If mail delivery failed:
-  // In development, keep token valid so testing can proceed with console link
-  if (!isProd) {
-    return res.status(200).json({
-      status: "success",
-      message: "Password reset link generated! (Check console for reset link)",
-      emailSent: false,
-      dev_reset_url: resetURL,
-      token: resetToken,
-    });
-  }
-
-  // In production, invalidate token if email completely failed
-  user.passwordResetToken = undefined;
-  user.passwordResetExpires = undefined;
-  await user.save({ validateBeforeSave: false });
-
-  return res.status(503).json({
-    status: "error",
-    message:
-      mailError?.message ||
-      "There was an error sending the reset email. Please try again later or contact support.",
-  });
 });
 
-exports.resetPassword = catchAsync(async (req, res, next) => {
-  // 1) Validate token
-  const token = req.body.token ? String(req.body.token).trim() : "";
+// ==========================================
+// RESET PASSWORD (Requires passwordConfirm + Revokes All Old Sessions)
+// ==========================================
+exports.resetPassword = catchAsync(async (req, res) => {
+  const token = req.body?.token ? String(req.body.token).trim() : "";
   if (!token) {
     return res.status(400).json({
       status: "error",
-      message: "Reset token is missing or invalid. Please request a new password reset link.",
+      message: "Reset token is missing or invalid.",
     });
   }
 
-  // 2) Get user based on the hashed token
-  const hashedToken = crypto
-    .createHash("sha256")
-    .update(token)
-    .digest("hex");
-
+  const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
   const user = await User.findOne({
     passwordResetToken: hashedToken,
     passwordResetExpires: { $gt: Date.now() },
-  }).select("+passwordResetToken +passwordResetExpires");
+  }).select("+passwordResetToken +passwordResetExpires +security.tokenVersion");
 
-  // 3) If token has expired or invalid
   if (!user) {
     return res.status(400).json({
       status: "error",
-      message: "Password reset token is invalid or has expired. Please request a new link.",
+      message: "Password reset token is invalid or has expired.",
     });
   }
 
-  // 4) Validate new password
-  const { password, passwordConfirm } = req.body;
-  if (!password || typeof password !== "string") {
-    return res.status(400).json({
-      status: "error",
-      message: "Password is required",
-    });
-  }
-
-  if (passwordConfirm && password !== passwordConfirm) {
+  const { password, passwordConfirm } = req.body || {};
+  if (!passwordConfirm || password !== passwordConfirm) {
     return res.status(400).json({
       status: "error",
       message: "Passwords do not match.",
     });
   }
 
-  const isStrongReset =
-    password.length >= 8 &&
-    /[a-zA-Z]/.test(password) &&
-    /[0-9]/.test(password) &&
-    /[^a-zA-Z0-9]/.test(password);
-
-  if (!isStrongReset) {
+  if (!isStrongPasswordValue(password)) {
     return res.status(400).json({
       status: "error",
       message:
-        "Password must be strong. It must be at least 8 characters long and include numbers, letters, and special characters (!@#$%...).",
+        "Password must be strong: at least 8 characters with letters, numbers, and special characters (!@#$%...).",
     });
   }
 
-  // 5) Save new password (pre-save hook hashes with bcrypt)
+  const nextTv = getSafeTokenVersion(user) + 1;
   user.password = password;
-  user.passwordConfirm = passwordConfirm;
   user.passwordResetToken = undefined;
   user.passwordResetExpires = undefined;
+  user.security = user.security || {};
+  user.security.tokenVersion = nextTv;
+  user.activeSessions = [];
+  user.linkedDevices = [];
   await user.save();
 
-  // 6) Sign new JWT token and log user in
-  const authToken = signToken(user._id);
+  const authToken = signToken(user._id, nextTv);
 
   res.status(200).json({
     status: "success",
-    message: "Password Reset Successfully",
+    message: "Password reset successfully. Other sessions have been signed out.",
     token: authToken,
     user_id: user._id,
   });
 });
 
-exports.getMe = catchAsync(async (req, res, next) => {
+exports.getMe = catchAsync(async (req, res) => {
   res.status(200).json({
     status: "success",
     data: req.user,

@@ -1,10 +1,9 @@
-import React, { useState, useEffect } from "react";
+import React, { memo, useCallback, useEffect, useState } from "react";
 import { useTheme, alpha } from "@mui/material/styles";
 import {
   Avatar,
   Backdrop,
   Box,
-  IconButton,
   Stack,
   Typography,
 } from "@mui/material";
@@ -22,6 +21,8 @@ import LogoutDialog from "../../components/LogoutDialog";
 import { useDispatch, useSelector } from "react-redux";
 import { CloseSidebar, SelectConversation } from "../../redux/slices/app";
 import getAvatarUrl from "../../utils/getAvatarUrl";
+import { useSwipeTabs } from "../../contexts/SwipeTabsContext";
+import { isMainTabPathname } from "../../utils/swipeTabsHelpers";
 
 // Standard navigation items displayed on the bottom bar
 const LEFT_NAV_ITEMS = [
@@ -73,6 +74,97 @@ const ARC_OPTIONS = [
   },
 ];
 
+const RADIUS = 115;
+const START_ANGLE = 135;
+const END_ANGLE = 45;
+const ANGLE_STEP = (START_ANGLE - END_ANGLE) / (ARC_OPTIONS.length - 1);
+
+const ArcSpeedDial = memo(function ArcSpeedDial({ isOpen, onSelect }) {
+  const theme = useTheme();
+  return (
+    <>
+      {ARC_OPTIONS.map((el, i) => {
+        const angleDeg = START_ANGLE - i * ANGLE_STEP;
+        const angleRad = (angleDeg * Math.PI) / 180;
+        const x = Math.round(RADIUS * Math.cos(angleRad));
+        const y = Math.round(-RADIUS * Math.sin(angleRad));
+
+        return (
+          <Box
+            key={el.title}
+            onClick={() => onSelect(el)}
+            sx={{
+              position: "absolute",
+              left: "50%",
+              top: "50%",
+              marginLeft: "-24px",
+              marginTop: "-24px",
+              width: 48,
+              height: 48,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 1250,
+              cursor: "pointer",
+              pointerEvents: isOpen ? "auto" : "none",
+              opacity: isOpen ? 1 : 0,
+              transform: isOpen
+                ? `translate(${x}px, ${y}px) scale(1)`
+                : "translate(0, 0) scale(0.2)",
+              transition: `transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) ${
+                i * 0.03
+              }s, opacity 0.2s ease`,
+            }}
+          >
+            <Box
+              sx={{
+                width: 44,
+                height: 44,
+                borderRadius: "50%",
+                backgroundColor: el.color,
+                color: "#ffffff",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                boxShadow: `0 4px 14px ${alpha(el.color, 0.45)}`,
+                transition: "transform 0.15s ease",
+                "&:active": {
+                  transform: "scale(0.92)",
+                },
+              }}
+            >
+              {el.icon}
+            </Box>
+            <Typography
+              variant="caption"
+              sx={{
+                mt: 0.5,
+                fontSize: "0.68rem",
+                fontWeight: 700,
+                color:
+                  theme.palette.mode === "light" ? "#1E293B" : "#F8FAFC",
+                backgroundColor:
+                  theme.palette.mode === "light"
+                    ? "rgba(255, 255, 255, 0.95)"
+                    : "rgba(15, 23, 42, 0.92)",
+                px: 0.75,
+                py: 0.2,
+                borderRadius: 1,
+                boxShadow: "0 2px 6px rgba(0,0,0,0.22)",
+                whiteSpace: "nowrap",
+                pointerEvents: "none",
+              }}
+            >
+              {el.title}
+            </Typography>
+          </Box>
+        );
+      })}
+    </>
+  );
+});
+
 const BottomNav = () => {
   const theme = useTheme();
   const navigate = useNavigate();
@@ -81,30 +173,54 @@ const BottomNav = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [openLogout, setOpenLogout] = useState(false);
 
-  const { user, sideBar } = useSelector((state) => state.app);
+  const user = useSelector((state) => state.app.user);
+  const isSideBarOpen = useSelector((state) => Boolean(state.app.sideBar?.open));
+  const swipeCtx = useSwipeTabs();
+  const subscribeDragProgress = swipeCtx?.subscribeDragProgress;
+  const selectTab = swipeCtx?.selectTab;
   const currentPath = location.pathname.toLowerCase();
+  const [liveDragTab, setLiveDragTab] = useState(null);
+
+  useEffect(() => {
+    if (!subscribeDragProgress) return undefined;
+    return subscribeDragProgress((snapshot) => {
+      if (snapshot?.isDragging || snapshot?.isSettling) {
+        const nextTab = Math.round(snapshot.interpolatedPosition);
+        setLiveDragTab((prev) => (prev === nextTab ? prev : nextTab));
+      } else {
+        setLiveDragTab((prev) => (prev === null ? prev : null));
+      }
+    });
+  }, [subscribeDragProgress]);
 
   // Close arc menu if route changes
   useEffect(() => {
     setIsOpen(false);
   }, [location.pathname]);
 
-  const handleNavClick = (target) => {
-    setIsOpen(false);
-    if (target?.action === "logout") {
-      setOpenLogout(true);
-      return;
-    }
-    const path = typeof target === "string" ? target : target?.path;
-    if (!path) return;
-    if (sideBar?.open) {
-      dispatch(CloseSidebar());
-    }
-    if (path.toLowerCase() === "/app") {
-      dispatch(SelectConversation({ room_id: null }));
-    }
-    navigate(path);
-  };
+  const handleNavClick = useCallback(
+    (target) => {
+      setIsOpen(false);
+      if (target?.action === "logout") {
+        setOpenLogout(true);
+        return;
+      }
+      if (typeof target?.index === "number" && selectTab) {
+        selectTab(target.index);
+        return;
+      }
+      const path = typeof target === "string" ? target : target?.path;
+      if (!path) return;
+      if (isSideBarOpen) {
+        dispatch(CloseSidebar());
+      }
+      if (path.toLowerCase() === "/app") {
+        dispatch(SelectConversation({ room_id: null }));
+      }
+      navigate(path);
+    },
+    [dispatch, isSideBarOpen, navigate, selectTab]
+  );
 
   const toggleArcMenu = (e) => {
     e.stopPropagation();
@@ -118,16 +234,15 @@ const BottomNav = () => {
     setIsOpen((prev) => !prev);
   };
 
-  // Arc math: 5 items spread across a 90° span from 135° to 45°
-  const radius = 115;
-  const startAngle = 135;
-  const endAngle = 45;
-  const angleStep = (startAngle - endAngle) / (ARC_OPTIONS.length - 1);
-
   const renderNavButton = (el) => {
+    const isRouteSelected = isMainTabPathname(currentPath)
+      ? el.index === (swipeCtx ? swipeCtx.activeTab : -1) ||
+        currentPath === el.path.toLowerCase() ||
+        (el.path === "/app" &&
+          (currentPath === "/" || currentPath === "/index.html"))
+      : false;
     const isSelected =
-      currentPath === el.path.toLowerCase() ||
-      (el.path === "/app" && currentPath === "/");
+      liveDragTab !== null ? liveDragTab === el.index : isRouteSelected;
 
     const brandColor = "#00A884"; // WhatsApp signature emerald green
 
@@ -207,6 +322,7 @@ const BottomNav = () => {
       {/* Blurred Backdrop when Arc Menu is Open */}
       <Backdrop
         open={isOpen}
+        data-arc-menu-open={isOpen ? "true" : undefined}
         onClick={() => setIsOpen(false)}
         sx={{
           zIndex: 1150,
@@ -258,86 +374,7 @@ const BottomNav = () => {
             }}
           >
             {/* ARC SPEED-DIAL OPTIONS (0 to 90 degree fan) */}
-            {ARC_OPTIONS.map((el, i) => {
-              const angleDeg = startAngle - i * angleStep;
-              const angleRad = (angleDeg * Math.PI) / 180;
-              const x = Math.round(radius * Math.cos(angleRad));
-              const y = Math.round(-radius * Math.sin(angleRad));
-
-              return (
-                <Box
-                  key={el.title}
-                  onClick={() => handleNavClick(el)}
-                  sx={{
-                    position: "absolute",
-                    left: "50%",
-                    top: "50%",
-                    marginLeft: "-24px",
-                    marginTop: "-24px",
-                    width: 48,
-                    height: 48,
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    zIndex: 1250,
-                    cursor: "pointer",
-                    pointerEvents: isOpen ? "auto" : "none",
-                    opacity: isOpen ? 1 : 0,
-                    transform: isOpen
-                      ? `translate(${x}px, ${y}px) scale(1)`
-                      : "translate(0, 0) scale(0.2)",
-                    transition: `transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) ${
-                      i * 0.03
-                    }s, opacity 0.2s ease`,
-                  }}
-                >
-                  <Box
-                    sx={{
-                      width: 44,
-                      height: 44,
-                      borderRadius: "50%",
-                      backgroundColor: el.color,
-                      color: "#ffffff",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      boxShadow: `0 4px 14px ${alpha(el.color, 0.45)}`,
-                      transition: "transform 0.15s ease",
-                      "&:active": {
-                        transform: "scale(0.92)",
-                      },
-                    }}
-                  >
-                    {el.icon}
-                  </Box>
-                  <Typography
-                    variant="caption"
-                    sx={{
-                      mt: 0.5,
-                      fontSize: "0.68rem",
-                      fontWeight: 700,
-                      color:
-                        theme.palette.mode === "light"
-                          ? "#1E293B"
-                          : "#F8FAFC",
-                      backgroundColor:
-                        theme.palette.mode === "light"
-                          ? "rgba(255, 255, 255, 0.95)"
-                          : "rgba(15, 23, 42, 0.92)",
-                      px: 0.75,
-                      py: 0.2,
-                      borderRadius: 1,
-                      boxShadow: "0 2px 6px rgba(0,0,0,0.22)",
-                      whiteSpace: "nowrap",
-                      pointerEvents: "none",
-                    }}
-                  >
-                    {el.title}
-                  </Typography>
-                </Box>
-              );
-            })}
+            <ArcSpeedDial isOpen={isOpen} onSelect={handleNavClick} />
 
             {/* CENTER PROFILE BUTTON (Rotates 0° to 90° on click) */}
             <Stack

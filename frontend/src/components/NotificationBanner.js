@@ -4,6 +4,7 @@ import { BellRinging, X } from "phosphor-react";
 import {
   getNotificationPermission,
   requestNotificationPermission,
+  openNotificationSettings,
 } from "../utils/notification";
 
 const NotificationBanner = () => {
@@ -14,7 +15,18 @@ const NotificationBanner = () => {
   const [showBlockedGuide, setShowBlockedGuide] = useState(false);
 
   useEffect(() => {
-    setPermission(getNotificationPermission());
+    const syncPerm = () => {
+      const next = getNotificationPermission();
+      setPermission(next);
+      if (next === "granted") {
+        setShowBlockedGuide(false);
+      }
+    };
+    syncPerm();
+    window.addEventListener("native_permissions_updated", syncPerm);
+    return () => {
+      window.removeEventListener("native_permissions_updated", syncPerm);
+    };
   }, []);
 
   // If already granted or unsupported or dismissed, don't show
@@ -108,15 +120,32 @@ const NotificationBanner = () => {
           }}
         >
           <Typography variant="caption" sx={{ color: "#fff", display: "block", mb: 1 }}>
-            🔒 Notifications are currently blocked by your browser. To allow them:
+            🔒 Notifications are currently blocked in settings. To allow them:
           </Typography>
-          <Typography variant="caption" sx={{ color: "rgba(255,255,255,0.85)", display: "block", pl: 1 }}>
-            1. Click the <strong>lock/tune icon (🔒)</strong> on the left side of your browser's address bar.
-            <br />
-            2. Toggle <strong>Notifications</strong> to <strong>Allow</strong>.
-            <br />
-            3. Refresh this page to receive alerts outside the chat!
-          </Typography>
+          {typeof window !== "undefined" && window.AndroidNotificationBridge?.openNotificationSettings ? (
+            <Typography
+              variant="caption"
+              onClick={() => openNotificationSettings()}
+              sx={{
+                color: "#ffeb3b",
+                fontWeight: "bold",
+                cursor: "pointer",
+                textDecoration: "underline",
+                display: "inline-block",
+                mt: 0.5,
+              }}
+            >
+              Open Android App Notification Settings &gt;
+            </Typography>
+          ) : (
+            <Typography variant="caption" sx={{ color: "rgba(255,255,255,0.85)", display: "block", pl: 1 }}>
+              1. Click the <strong>lock/tune icon (🔒)</strong> on the left side of your browser's address bar.
+              <br />
+              2. Toggle <strong>Notifications</strong> to <strong>Allow</strong>.
+              <br />
+              3. Refresh this page to receive alerts outside the chat!
+            </Typography>
+          )}
         </Box>
       </Collapse>
     </Box>

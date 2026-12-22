@@ -10,10 +10,30 @@ import { Provider as ReduxProvider } from "react-redux";
 // contexts
 import SettingsProvider from "./contexts/SettingsContext";
 import { store } from "./redux/store";
+import { BASE_URL } from "./config";
 import { initServiceWorker } from "./utils/notification";
 
 // Register notification service worker
 initServiceWorker();
+
+// Sync logged in user with Android native background service on startup
+if (typeof window !== "undefined") {
+  const syncNativeUser = () => {
+    try {
+      const uid = window.localStorage.getItem("user_id");
+      const tok =
+        window.localStorage.getItem("token") ||
+        window.localStorage.getItem("accessToken") ||
+        "";
+      if (uid && window.AndroidNotificationBridge?.setLoggedInUser) {
+        window.AndroidNotificationBridge.setLoggedInUser(uid, tok, BASE_URL);
+      }
+    } catch (e) {}
+  };
+  syncNativeUser();
+  setTimeout(syncNativeUser, 1000);
+  setTimeout(syncNativeUser, 3000);
+}
 
 const root = ReactDOM.createRoot(document.getElementById("root"));
 

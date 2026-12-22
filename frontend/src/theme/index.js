@@ -28,9 +28,20 @@ export default function ThemeProvider({ children }) {
   const isLight = themeMode === "light";
 
   useEffect(() => {
+    const statusHex = isLight ? "#F8FAFF" : "#161C24";
+    const navHex = isLight ? "#FFFFFF" : "#212B36";
+    const bgHex = isLight ? "#FFFFFF" : "#161C24";
+
+    if (typeof document !== "undefined") {
+      document.documentElement.style.backgroundColor = bgHex;
+      document.documentElement.style.color = isLight ? "#212B36" : "#FFFFFF";
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+      if (metaThemeColor) {
+        metaThemeColor.setAttribute("content", statusHex);
+      }
+    }
+
     if (typeof window !== "undefined" && window.AndroidThemeBridge?.setSystemBars) {
-      const statusHex = isLight ? "#F8FAFF" : "#161C24";
-      const navHex = isLight ? "#FFFFFF" : "#212B36";
       window.AndroidThemeBridge.setSystemBars(statusHex, navHex, isLight);
     }
   }, [isLight]);

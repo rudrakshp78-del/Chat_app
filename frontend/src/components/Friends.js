@@ -13,7 +13,7 @@ import {
 import { useTheme, styled } from "@mui/material/styles";
 import { useDispatch, useSelector } from "react-redux";
 import StyledBadge from "./StyledBadge";
-import { socket } from "../socket";
+import { connectSocket, socket } from "../socket";
 import {
   BellSlash,
   Chat,
@@ -94,36 +94,57 @@ const UserComponent = ({
       return;
     }
 
-    if (isSent) {
-      setFriendRequestSent(_id, false, uid);
-      setIsSent(false);
+    if (!socket || !socket.connected) {
+      connectSocket(uid);
       dispatch(
         showSnackbar({
-          severity: "info",
-          message: `Friend request removed for ${name}`,
+          severity: "error",
+          message: "You are offline. Reconnecting—please try again.",
         })
       );
-    } else {
-      setFriendRequestSent(_id, true, uid);
-      setIsSent(true);
+      return;
+    }
 
-      if (socket) {
-        socket.emit(
-          "friend_request",
-          {
-            to: _id,
-            from: uid,
-          },
-          () => {
-            dispatch(
-              showSnackbar({
-                severity: "success",
-                message: `Friend request sent to ${name}`,
-              })
-            );
-          }
+    if (isSent) {
+      socket.emit("cancel_request", { to: _id }, (res) => {
+        if (res?.status === "error") {
+          dispatch(
+            showSnackbar({
+              severity: "error",
+              message: res?.message || `Could not cancel request for ${name}`,
+            })
+          );
+          return;
+        }
+        setFriendRequestSent(_id, false, uid);
+        setIsSent(false);
+        dispatch(
+          showSnackbar({
+            severity: "info",
+            message: `Friend request cancelled for ${name}`,
+          })
         );
-      }
+      });
+    } else {
+      socket.emit("friend_request", { to: _id }, (res) => {
+        if (res?.status === "error") {
+          dispatch(
+            showSnackbar({
+              severity: "error",
+              message: res?.message || `Could not send request to ${name}`,
+            })
+          );
+          return;
+        }
+        setFriendRequestSent(_id, true, uid);
+        setIsSent(true);
+        dispatch(
+          showSnackbar({
+            severity: "success",
+            message: `Friend request sent to ${name}`,
+          })
+        );
+      });
     }
   };
 
@@ -243,24 +264,37 @@ const FriendRequestComponent = ({
       return;
     }
 
-    if (!socket) {
-      console.error("Socket is not connected");
+    const uid = window.localStorage.getItem("user_id");
+    if (!socket || !socket.connected) {
+      if (uid) connectSocket(uid);
+      dispatch(
+        showSnackbar({
+          severity: "error",
+          message: "You are offline. Reconnecting—please try again.",
+        })
+      );
       return;
     }
 
-    const uid = window.localStorage.getItem("user_id");
-    setFriendRequestAccepted(id, true, uid);
-    setIsAccepted(true);
-
-    socket.emit("accept_request", {
-      request_id: id,
+    socket.emit("accept_request", { request_id: id }, (res) => {
+      if (res?.status === "error") {
+        dispatch(
+          showSnackbar({
+            severity: "error",
+            message: res?.message || `Could not accept request from ${name}`,
+          })
+        );
+        return;
+      }
+      setFriendRequestAccepted(id, true, uid);
+      setIsAccepted(true);
+      dispatch(
+        showSnackbar({
+          severity: "success",
+          message: `Accepted friend request from ${name}`,
+        })
+      );
     });
-    dispatch(
-      showSnackbar({
-        severity: "success",
-        message: `Accepted friend request from ${name}`,
-      })
-    );
   };
 
   return (
@@ -409,6 +443,8 @@ const FriendComponent = ({
     }
   };
 
+  React.useEffect(() => () => clearHold(), []);
+
   const startHold = (clientX, clientY) => {
     clearHold();
     holdTimerRef.current = setTimeout(() => {
@@ -514,7 +550,7 @@ const FriendComponent = ({
             <Stack spacing={0.2}>
               <Typography variant="subtitle2">{name}</Typography>
               <Typography variant="caption" color="text.secondary">
-                {retentionInfo.badge} {retentionInfo.shortLabel}
+                {retentionInfo.badge}
                 {isMuted ? " • 🔕 Muted" : ""}
               </Typography>
             </Stack>
@@ -530,8 +566,14 @@ const FriendComponent = ({
                 }
 
                 if (!socket.connected) {
-                  socket.io.opts.query = { user_id: current_user_id };
-                  socket.connect();
+                  connectSocket(current_user_id);
+                  dispatch(
+                    showSnackbar({
+                      severity: "info",
+                      message: "Reconnecting to start chat. Please tap again.",
+                    })
+                  );
+                  return;
                 }
 
                 // start a new conversation

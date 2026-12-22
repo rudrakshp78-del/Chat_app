@@ -64,11 +64,19 @@ import {
   getFriendNickname,
   isFriendPinned,
   toggleFriendPinned,
+  setChatClearedTimestamp,
 } from "../utils/chatSettingsHelpers";
+import {
+  isChatArchived,
+  toggleChatArchived,
+  hasGroupId,
+  deleteGroupInDb,
+} from "../utils/chatStatesStore";
 import {
   ChatRetentionDialog,
   ManageFriendshipDialog,
 } from "./PersonSettingsDialogs";
+import FullScreenImageViewer from "./FullScreenImageViewer";
 
 const truncateText = (string, n) => {
   return string?.length > n ? `${string?.slice(0, n)}...` : string;
@@ -124,9 +132,14 @@ const ChatElement = ({
   about,
   last_msg_outgoing,
   last_msg_status,
+  last_msg_file,
+  last_msg_type,
+  isGroup = false,
+  disableSwipeReply = false,
 }) => {
   const dispatch = useDispatch();
-  const { room_id, sideBar } = useSelector((state) => state.app);
+  const room_id = useSelector((state) => state.app.room_id);
+  const isSideBarOpen = useSelector((state) => Boolean(state.app.sideBar?.open));
   const selectedChatId = room_id?.toString();
   const isSelected = Boolean(
     selectedChatId && id && selectedChatId === id.toString()
@@ -135,25 +148,27 @@ const ChatElement = ({
   const current_user_id = authUserId || window.localStorage.getItem("user_id");
 
   const chatBoxRef = React.useRef(null);
+  const replyIconRef = React.useRef(null);
   const holdTimerRef = React.useRef(null);
   const gestureRef = React.useRef({
     active: false,
     startX: 0,
     startY: 0,
     swiping: false,
+    rejected: false,
     longPressed: false,
+    offset: 0,
+    rafId: 0,
   });
 
   const [contextMenu, setContextMenu] = React.useState(null);
   const [openDeleteModal, setOpenDeleteModal] = React.useState(false);
   const [openClearModal, setOpenClearModal] = React.useState(false);
   const [openMuteModal, setOpenMuteModal] = React.useState(false);
+  const [openImageViewer, setOpenImageViewer] = React.useState(false);
   const [muteDuration, setMuteDuration] = React.useState("always");
   const [openRetentionDialog, setOpenRetentionDialog] = React.useState(false);
   const [openFriendshipDialog, setOpenFriendshipDialog] = React.useState(false);
-
-  const [swipeOffset, setSwipeOffset] = React.useState(0);
-  const [isSwiping, setIsSwiping] = React.useState(false);
 
   const [isMuted, setIsMuted] = React.useState(() => isConversationMuted(id));
   const [retentionMode, setRetentionModeState] = React.useState(() =>
@@ -169,12 +184,15 @@ const ChatElement = ({
     setRetentionModeState(getChatRetentionMode(id));
     setNicknameState(getFriendNickname(id));
     setIsPinnedState(isFriendPinned(id));
+    setIsArchived(isChatArchived(id));
   }, [id]);
 
   React.useEffect(() => {
     const handleMuteChange = (e) => {
-      if (e.detail?.conversation_id?.toString() === id?.toString()) {
-        setIsMuted(e.detail.isMuted);
+      if (e.detail?.bulk) {
+        setIsMuted(isConversationMuted(id));
+      } else if (e.detail?.conversation_id?.toString() === id?.toString()) {
+        setIsMuted(Boolean(e.detail.isMuted));
       }
     };
     const handleRetentionChange = (e) => {
@@ -186,9 +204,13 @@ const ChatElement = ({
       setNicknameState(getFriendNickname(id));
       setIsPinnedState(isFriendPinned(id));
     };
+    const handleArchivedUpdate = () => {
+      setIsArchived(isChatArchived(id));
+    };
     window.addEventListener("conversation_mute_changed", handleMuteChange);
     window.addEventListener("chat_retention_changed", handleRetentionChange);
     window.addEventListener("friendship_updated", handleFriendshipUpdate);
+    window.addEventListener("archived_chats_updated", handleArchivedUpdate);
     return () => {
       window.removeEventListener("conversation_mute_changed", handleMuteChange);
       window.removeEventListener(
@@ -196,6 +218,7 @@ const ChatElement = ({
         handleRetentionChange
       );
       window.removeEventListener("friendship_updated", handleFriendshipUpdate);
+      window.removeEventListener("archived_chats_updated", handleArchivedUpdate);
     };
   }, [id]);
 
@@ -207,7 +230,13 @@ const ChatElement = ({
   };
 
   React.useEffect(() => {
-    return () => clearHoldTimer();
+    return () => {
+      clearHoldTimer();
+      const rafId = gestureRef.current.rafId;
+      if (rafId && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, []);
 
   const navigate = useNavigate();
@@ -215,7 +244,7 @@ const ChatElement = ({
   const displayName = nickname || name;
 
   const selectThisChat = () => {
-    if (sideBar?.open) {
+    if (isSideBarOpen) {
       dispatch(CloseSidebar());
     }
     dispatch(SelectConversation({ room_id: id }));
@@ -253,14 +282,47 @@ const ChatElement = ({
     }, 120);
   };
 
-  const startGesture = (clientX, clientY) => {
+  const triggerReplyRef = React.useRef(null);
+  triggerReplyRef.current = triggerReplyToChat;
+
+  const canSwipeReplyRef = React.useRef(false);
+  canSwipeReplyRef.current = !isGroup && !disableSwipeReply;
+
+  const applySwipeDom = React.useCallback((offset, animate = false) => {
+    const boxEl = chatBoxRef.current;
+    if (boxEl) {
+      boxEl.style.transition = animate
+        ? "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)"
+        : "none";
+      boxEl.style.transform =
+        offset > 0 ? `translate3d(${offset}px, 0, 0)` : "translate3d(0px, 0, 0)";
+    }
+    const iconEl = replyIconRef.current;
+    if (iconEl) {
+      const progress = Math.min(1, offset / CHAT_SWIPE_THRESHOLD);
+      const ready = offset >= CHAT_SWIPE_THRESHOLD;
+      iconEl.style.visibility = offset > 0 || animate ? "visible" : "hidden";
+      iconEl.style.opacity = String(offset > 0 ? progress : 0);
+      iconEl.style.transform = `scale(${0.65 + progress * 0.4})`;
+      iconEl.dataset.ready = ready ? "true" : "false";
+    }
+  }, []);
+
+  const startGesture = React.useCallback((clientX, clientY) => {
     clearHoldTimer();
+    const g = gestureRef.current;
+    if (g.rafId && typeof window !== "undefined") {
+      window.cancelAnimationFrame(g.rafId);
+    }
     gestureRef.current = {
       active: true,
       startX: clientX,
       startY: clientY,
       swiping: false,
+      rejected: false,
       longPressed: false,
+      offset: 0,
+      rafId: 0,
     };
 
     holdTimerRef.current = setTimeout(() => {
@@ -277,45 +339,129 @@ const ChatElement = ({
         });
       }
     }, CHAT_HOLD_DURATION_MS);
-  };
+  }, []);
 
-  const moveGesture = (clientX, clientY) => {
-    if (!gestureRef.current.active) return;
+  const moveGesture = React.useCallback(
+    (clientX, clientY, originalEvent) => {
+      const g = gestureRef.current;
+      if (!g.active || g.rejected) return;
 
-    const dx = clientX - gestureRef.current.startX;
-    const dy = clientY - gestureRef.current.startY;
+      if (typeof window !== "undefined" && window.__swipeTabDragging) {
+        clearHoldTimer();
+        g.rejected = true;
+        if (g.swiping) {
+          g.swiping = false;
+          g.offset = 0;
+          applySwipeDom(0, true);
+        }
+        return;
+      }
 
-    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+      const dx = clientX - g.startX;
+      const dy = clientY - g.startY;
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
+
+      if (absDx > 8 || absDy > 8) {
+        clearHoldTimer();
+      }
+
+      if (!canSwipeReplyRef.current) {
+        return;
+      }
+
+      if (!g.swiping) {
+        if (dx < -6 || (absDy > 10 && absDy > absDx * 1.15)) {
+          g.rejected = true;
+          return;
+        }
+        if (dx > 8 && absDx > absDy * 1.15) {
+          g.swiping = true;
+        } else {
+          return;
+        }
+      }
+
+      if (originalEvent?.cancelable) {
+        originalEvent.preventDefault();
+      }
+
+      const damped = Math.max(0, Math.min(72, (dx - 8) * 0.75));
+      g.offset = damped;
+
+      if (!g.rafId && typeof window !== "undefined") {
+        g.rafId = window.requestAnimationFrame(() => {
+          gestureRef.current.rafId = 0;
+          if (!gestureRef.current.active || !gestureRef.current.swiping) return;
+          applySwipeDom(gestureRef.current.offset, false);
+        });
+      }
+    },
+    [applySwipeDom]
+  );
+
+  const endGesture = React.useCallback(
+    (cancelled = false) => {
       clearHoldTimer();
-    }
+      const g = gestureRef.current;
+      if (g.rafId && typeof window !== "undefined") {
+        window.cancelAnimationFrame(g.rafId);
+        g.rafId = 0;
+      }
 
-    // Slide right on chat item to reply (like WhatsApp)
-    if (dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-      gestureRef.current.swiping = true;
-      setIsSwiping(true);
-      const damped = Math.min(72, (dx - 10) * 0.75);
-      setSwipeOffset(damped);
-    }
-  };
+      const wasSwiping = g.swiping;
+      const finalOffset = g.offset;
 
-  const endGesture = () => {
-    clearHoldTimer();
-    if (gestureRef.current.swiping) {
-      if (swipeOffset >= CHAT_SWIPE_THRESHOLD) {
+      if (!cancelled && wasSwiping && finalOffset >= CHAT_SWIPE_THRESHOLD) {
         if (typeof navigator !== "undefined" && navigator.vibrate) {
           navigator.vibrate(25);
         }
-        triggerReplyToChat();
+        triggerReplyRef.current?.();
       }
-    }
-    gestureRef.current.active = false;
-    setTimeout(() => {
-      gestureRef.current.swiping = false;
-      gestureRef.current.longPressed = false;
-    }, 60);
-    setIsSwiping(false);
-    setSwipeOffset(0);
-  };
+
+      g.active = false;
+      g.offset = 0;
+      g.rejected = false;
+      if (wasSwiping) {
+        applySwipeDom(0, true);
+      }
+      setTimeout(() => {
+        gestureRef.current.swiping = false;
+        gestureRef.current.longPressed = false;
+      }, 60);
+    },
+    [applySwipeDom]
+  );
+
+  React.useEffect(() => {
+    const el = chatBoxRef.current;
+    if (!el) return undefined;
+
+    const onTouchStart = (e) => {
+      if (e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      if (touch) startGesture(touch.clientX, touch.clientY);
+    };
+    const onTouchMove = (e) => {
+      if (e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      if (touch) moveGesture(touch.clientX, touch.clientY, e);
+    };
+    const onTouchEnd = () => endGesture(false);
+    const onTouchCancel = () => endGesture(true);
+
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchCancel, { passive: true });
+
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchCancel);
+    };
+  }, [startGesture, moveGesture, endGesture]);
 
   const handleContextMenu = (event) => {
     event.preventDefault();
@@ -339,7 +485,7 @@ const ChatElement = ({
     handleCloseContextMenu();
     selectThisChat();
     dispatch(UpdateSidebarType("CONTACT"));
-    if (!sideBar?.open) {
+    if (!isSideBarOpen) {
       dispatch(ToggleSidebar());
     }
   };
@@ -359,7 +505,7 @@ const ChatElement = ({
     dispatch(
       showSnackbar({
         severity: "success",
-        message: `${info.badge} Chat with ${displayName} set to: ${info.label}`,
+        message: `${info.badge} - Chat with ${displayName} updated`,
       })
     );
   };
@@ -428,51 +574,20 @@ const ChatElement = ({
     );
   };
 
-  const [isArchived, setIsArchived] = React.useState(() => {
-    try {
-      const archived = JSON.parse(
-        localStorage.getItem("trackon_archived_chats") || "[]"
-      );
-      return Boolean(id && archived.includes(String(id)));
-    } catch {
-      return false;
-    }
-  });
+  const [isArchived, setIsArchived] = React.useState(() => isChatArchived(id));
 
   const handleArchiveMenuClick = (e) => {
     e.stopPropagation();
     handleCloseContextMenu();
     if (!id) return;
-    try {
-      const archived = JSON.parse(
-        localStorage.getItem("trackon_archived_chats") || "[]"
-      );
-      const key = String(id);
-      let next;
-      if (archived.includes(key)) {
-        next = archived.filter((item) => item !== key);
-        setIsArchived(false);
-        dispatch(
-          showSnackbar({
-            severity: "success",
-            message: "Chat unarchived",
-          })
-        );
-      } else {
-        next = Array.from(new Set([...archived, key]));
-        setIsArchived(true);
-        dispatch(
-          showSnackbar({
-            severity: "info",
-            message: "Chat archived",
-          })
-        );
-      }
-      localStorage.setItem("trackon_archived_chats", JSON.stringify(next));
-      window.dispatchEvent(new CustomEvent("archived_chats_updated"));
-    } catch (err) {
-      console.error(err);
-    }
+    const nextArchived = toggleChatArchived(id);
+    setIsArchived(nextArchived);
+    dispatch(
+      showSnackbar({
+        severity: nextArchived ? "info" : "success",
+        message: nextArchived ? "Chat archived" : "Chat unarchived",
+      })
+    );
   };
 
   const handleClearChatClick = (e) => {
@@ -484,6 +599,7 @@ const ChatElement = ({
   const handleConfirmClearChat = (e) => {
     if (e) e.stopPropagation();
     if (!id) return;
+    setChatClearedTimestamp(id, current_user_id);
     socket.emit("clear_chat", {
       conversation_id: id,
       user_id: current_user_id,
@@ -507,30 +623,15 @@ const ChatElement = ({
   const handleConfirmDelete = (e) => {
     if (e) e.stopPropagation();
     if (!id) return;
+    setChatClearedTimestamp(id, current_user_id);
 
-    socket.emit("delete_chat", {
-      conversation_id: id,
-      user_id: current_user_id,
-    });
-
-    try {
-      const existingGroups = JSON.parse(
-        localStorage.getItem("trackon_custom_groups") || "[]"
-      );
-      if (Array.isArray(existingGroups)) {
-        const nextGroups = existingGroups.filter(
-          (g) => String(g?.id) !== String(id)
-        );
-        if (nextGroups.length !== existingGroups.length) {
-          localStorage.setItem(
-            "trackon_custom_groups",
-            JSON.stringify(nextGroups)
-          );
-          window.dispatchEvent(new CustomEvent("groups_updated"));
-        }
-      }
-    } catch (err) {
-      console.error(err);
+    if (hasGroupId(id)) {
+      deleteGroupInDb(id);
+    } else {
+      socket.emit("delete_chat", {
+        conversation_id: id,
+        user_id: current_user_id,
+      });
     }
 
     dispatch(DeleteDirectConversation({ conversation_id: id }));
@@ -549,8 +650,6 @@ const ChatElement = ({
   };
 
   const theme = useTheme();
-  const swipeProgress = Math.min(1, swipeOffset / CHAT_SWIPE_THRESHOLD);
-  const isReadyToReply = swipeOffset >= CHAT_SWIPE_THRESHOLD;
   const retentionInfo = getRetentionInfo(retentionMode);
 
   return (
@@ -565,55 +664,55 @@ const ChatElement = ({
         }}
       >
         {/* WhatsApp Slide-to-Reply Indicator Icon behind Chat Row */}
-        {swipeOffset > 0 && (
-          <Box
-            sx={{
-              position: "absolute",
-              left: 12,
-              top: "50%",
-              marginTop: "-17px",
-              zIndex: 1,
-              width: 34,
-              height: 34,
-              borderRadius: "50%",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              bgcolor: isReadyToReply
-                ? theme.palette.primary.main
-                : alpha(theme.palette.primary.main, 0.2),
-              color: isReadyToReply ? "#fff" : theme.palette.primary.main,
-              opacity: swipeProgress,
-              transform: `scale(${0.65 + swipeProgress * 0.4})`,
-              transition: "background-color 0.15s ease, color 0.15s ease",
-              pointerEvents: "none",
-            }}
-          >
-            <ArrowBendUpLeft size={18} weight="bold" />
-          </Box>
-        )}
+        <Box
+          ref={replyIconRef}
+          data-ready="false"
+          sx={{
+            position: "absolute",
+            left: 12,
+            top: "50%",
+            marginTop: "-17px",
+            zIndex: 1,
+            width: 34,
+            height: 34,
+            borderRadius: "50%",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            bgcolor: alpha(theme.palette.primary.main, 0.2),
+            color: theme.palette.primary.main,
+            '&[data-ready="true"]': {
+              bgcolor: theme.palette.primary.main,
+              color: "#fff",
+            },
+            visibility: "hidden",
+            opacity: 0,
+            transform: "scale(0.65)",
+            transition:
+              "background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease",
+            pointerEvents: "none",
+            willChange: "transform, opacity",
+          }}
+        >
+          <ArrowBendUpLeft size={18} weight="bold" />
+        </Box>
 
         <StyledChatBox
           ref={chatBoxRef}
+          data-chat-item={isGroup || disableSwipeReply ? undefined : "true"}
           onContextMenu={handleContextMenu}
-          onTouchStart={(e) => {
-            const touch = e.touches[0];
-            if (touch) startGesture(touch.clientX, touch.clientY);
-          }}
-          onTouchMove={(e) => {
-            const touch = e.touches[0];
-            if (touch) moveGesture(touch.clientX, touch.clientY);
-          }}
-          onTouchEnd={endGesture}
-          onTouchCancel={endGesture}
           onMouseDown={(e) => {
             if (e.button === 0) startGesture(e.clientX, e.clientY);
           }}
           onMouseMove={(e) => {
-            if (gestureRef.current.active) moveGesture(e.clientX, e.clientY);
+            if (gestureRef.current.active) moveGesture(e.clientX, e.clientY, e);
           }}
-          onMouseUp={endGesture}
-          onMouseLeave={endGesture}
+          onMouseUp={() => {
+            if (gestureRef.current.active) endGesture(false);
+          }}
+          onMouseLeave={() => {
+            if (gestureRef.current.active) endGesture(true);
+          }}
           onClick={() => {
             if (gestureRef.current.longPressed || gestureRef.current.swiping) {
               return;
@@ -627,11 +726,8 @@ const ChatElement = ({
             borderRadius: 2,
             userSelect: "none",
             WebkitUserSelect: "none",
-            transform:
-              swipeOffset > 0 ? `translateX(${swipeOffset}px)` : "none",
-            transition: isSwiping
-              ? "none"
-              : "all 0.22s cubic-bezier(0.2, 0.8, 0.2, 1)",
+            willChange: "transform",
+            transition: "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
             boxShadow: isSelected
               ? (theme.palette.mode === "light"
                   ? `0 4px 14px ${alpha(theme.palette.primary.main, 0.2)}`
@@ -653,18 +749,20 @@ const ChatElement = ({
               : (theme.palette.mode === "light"
                   ? "#ffffff"
                   : theme.palette.background.paper),
-            "&:hover": {
-              backgroundColor: isSelected
-                ? (theme.palette.mode === "light"
-                    ? alpha(theme.palette.primary.main, 0.14)
-                    : alpha(theme.palette.primary.main, 0.3))
-                : (theme.palette.mode === "light"
-                    ? alpha(theme.palette.primary.main, 0.04)
-                    : alpha(theme.palette.background.paper, 0.85)),
-              transform: isSwiping ? undefined : "translateY(-1px)",
-              boxShadow: (theme.palette.mode === "light"
-                ? "0 6px 16px rgba(0, 0, 0, 0.08)"
-                : "0 6px 16px rgba(0, 0, 0, 0.35)"),
+            "@media (hover: hover)": {
+              "&:hover": {
+                backgroundColor: isSelected
+                  ? (theme.palette.mode === "light"
+                      ? alpha(theme.palette.primary.main, 0.14)
+                      : alpha(theme.palette.primary.main, 0.3))
+                  : (theme.palette.mode === "light"
+                      ? alpha(theme.palette.primary.main, 0.04)
+                      : alpha(theme.palette.background.paper, 0.85)),
+                transform: "translateY(-1px)",
+                boxShadow: (theme.palette.mode === "light"
+                  ? "0 6px 16px rgba(0, 0, 0, 0.08)"
+                  : "0 6px 16px rgba(0, 0, 0, 0.35)"),
+              },
             },
           }}
           p={2}
@@ -724,6 +822,7 @@ const ChatElement = ({
                 </Stack>
                 <Stack direction="row" alignItems="center" spacing={0.4}>
                   {last_msg_outgoing &&
+                    String(last_msg_type || "").toLowerCase() !== "call" &&
                     (last_msg_status === "seen" ? (
                       <Checks
                         size={15}
@@ -743,12 +842,41 @@ const ChatElement = ({
                         style={{ color: "#8696a0", flexShrink: 0 }}
                       />
                     ))}
+                  {Boolean(
+                    last_msg_file &&
+                      (last_msg_type === "Media" ||
+                        String(last_msg_file).startsWith("data:image") ||
+                        String(last_msg_file).match(/\.(jpeg|jpg|gif|png|webp)/i))
+                  ) && (
+                    <Box
+                      component="img"
+                      src={last_msg_file}
+                      alt="Photo preview"
+                      title="Tap to view photo in full screen"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenImageViewer(true);
+                      }}
+                      sx={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: 0.65,
+                        objectFit: "cover",
+                        border: "1px solid rgba(0,0,0,0.12)",
+                        cursor: "pointer",
+                        flexShrink: 0,
+                        mr: 0.25,
+                        transition: "transform 0.15s ease",
+                        "&:hover": { transform: "scale(1.18)" },
+                      }}
+                    />
+                  )}
                   <Typography
                     variant="caption"
                     noWrap
                     sx={{ color: "text.secondary" }}
                   >
-                    {truncateText(msg, 20)}
+                    {truncateText(msg, 28)}
                   </Typography>
                 </Stack>
               </Stack>
@@ -827,7 +955,9 @@ const ChatElement = ({
                 color="text.secondary"
                 sx={{ display: "block", fontSize: 11 }}
               >
-                {retentionInfo.badge} Timer: {retentionInfo.shortLabel}
+                {retentionMode === "permanent"
+                  ? "Standard chat"
+                  : `Timer: ${retentionInfo.badge}`}
               </Typography>
             </Box>
           </Stack>
@@ -1095,6 +1225,17 @@ const ChatElement = ({
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* Full-Screen Image Viewer Dialog */}
+      {openImageViewer && (
+        <FullScreenImageViewer
+          open={openImageViewer}
+          onClose={() => setOpenImageViewer(false)}
+          src={last_msg_file}
+          title={displayName}
+          subtitle={time}
+        />
+      )}
     </>
   );
 };

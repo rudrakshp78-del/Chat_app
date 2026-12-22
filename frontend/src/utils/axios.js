@@ -52,6 +52,7 @@ export const refreshTokenNow = async () => {
         if (typeof window !== 'undefined') {
           window.localStorage.setItem('token', freshToken);
           window.localStorage.setItem('accessToken', freshToken);
+          window.dispatchEvent(new CustomEvent('trackon_token_updated', { detail: { token: freshToken } }));
         }
         axiosInstance.defaults.headers.common.Authorization = `Bearer ${freshToken}`;
 
@@ -59,6 +60,13 @@ export const refreshTokenNow = async () => {
           // Notify active socket connection of the fresh token
           const { updateSocketToken } = await import('../socket');
           updateSocketToken(freshToken);
+
+          if (typeof window !== 'undefined' && window.AndroidNotificationBridge?.setLoggedInUser) {
+            const uid = window.localStorage.getItem('user_id');
+            if (uid) {
+              window.AndroidNotificationBridge.setLoggedInUser(uid, freshToken, BASE_URL);
+            }
+          }
         } catch (e) {}
 
         processQueue(null, freshToken);
@@ -131,9 +139,16 @@ axiosInstance.interceptors.response.use(
     if (newToken && typeof window !== 'undefined') {
       window.localStorage.setItem('token', newToken);
       window.localStorage.setItem('accessToken', newToken);
+      window.dispatchEvent(new CustomEvent('trackon_token_updated', { detail: { token: newToken } }));
       axiosInstance.defaults.headers.common.Authorization = `Bearer ${newToken}`;
       import('../socket').then(({ updateSocketToken }) => {
         updateSocketToken(newToken);
+        if (typeof window !== 'undefined' && window.AndroidNotificationBridge?.setLoggedInUser) {
+          const uid = window.localStorage.getItem('user_id');
+          if (uid) {
+            window.AndroidNotificationBridge.setLoggedInUser(uid, newToken, BASE_URL);
+          }
+        }
       }).catch(() => {});
     }
     return response;
@@ -151,11 +166,23 @@ axiosInstance.interceptors.response.use(
 
     const isTokenExpired =
       error.response &&
-      (error.response.status === 401 || error.response.status === 500) &&
+      error.response.status === 401 &&
       (errorMsg === 'jwt expired' ||
         (typeof errorMsg === 'string' &&
           (errorMsg.toLowerCase().includes('jwt expired') ||
             errorMsg.toLowerCase().includes('token expired'))));
+
+    const isHardAuthRevoked =
+      error.response &&
+      error.response.status === 401 &&
+      typeof errorMsg === 'string' &&
+      (errorMsg.toLowerCase().includes('revoked') ||
+        errorMsg.toLowerCase().includes('password changed') ||
+        errorMsg.toLowerCase().includes('no longer exists'));
+
+    if (isHardAuthRevoked && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('trackon_auth_expired', { detail: { reason: errorMsg } }));
+    }
 
     if (isTokenExpired && !originalRequest._retry) {
       originalRequest._retry = true;
@@ -181,6 +208,12 @@ axiosInstance.interceptors.response.use(
         }
       } catch (refreshErr) {
         console.warn('Silent refresh token in response interceptor failed:', refreshErr);
+        const status = refreshErr?.response?.status;
+        if (status === 401 || status === 403) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('trackon_auth_expired', { detail: { reason: 'Session expired' } }));
+          }
+        }
       }
     }
 

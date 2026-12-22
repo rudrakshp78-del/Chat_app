@@ -9,13 +9,16 @@ import Conversation from "../../components/Conversation";
 import Contact from "../../components/Contact";
 import SharedMessages from "../../components/SharedMessages";
 import StarredMessages from "../../components/StarredMessages";
+import ChatCallHistory from "../../components/ChatCallHistory";
 
 
 const GeneralApp = () => {
   const theme = useTheme();
   const isDesktop = useResponsive("up", "md");
 
-  const { sideBar, chat_type, room_id } = useSelector((store) => store.app);
+  const sideBar = useSelector((store) => store.app.sideBar);
+  const chat_type = useSelector((store) => store.app.chat_type);
+  const room_id = useSelector((store) => store.app.room_id);
 
   const renderSidebar = () => {
     if (!sideBar?.open) return null;
@@ -29,6 +32,9 @@ const GeneralApp = () => {
 
       case "STARRED":
         return <StarredMessages />;
+
+      case "CALL_HISTORY":
+        return <ChatCallHistory />;
 
       default:
         return null;
@@ -55,7 +61,10 @@ const GeneralApp = () => {
             {renderSidebar()}
           </Box>
         ) : room_id !== null && chat_type === "individual" ? (
-          <Box sx={{ width: "100%", height: "100%", overflow: "hidden" }}>
+          <Box
+            data-no-tab-swipe="true"
+            sx={{ width: "100%", height: "100%", overflow: "hidden" }}
+          >
             <Conversation />
           </Box>
         ) : (
@@ -97,6 +106,9 @@ const GeneralApp = () => {
 
       {/* CENTER - CONVERSATION */}
       <Box
+        data-no-tab-swipe={
+          room_id !== null && chat_type === "individual" ? "true" : undefined
+        }
         sx={{
           flex: 1,
           minWidth: 0,
@@ -165,7 +177,7 @@ const GeneralApp = () => {
                 color="text.secondary"
                 sx={{ textAlign: "center", maxWidth: 360 }}
               >
-                End-to-end encrypted messaging, crystal-clear voice/video calls & real-time stories
+                Private messaging, crystal-clear voice/video calls &amp; real-time stories over encrypted HTTPS/WSS
               </Typography>
             </Stack>
 

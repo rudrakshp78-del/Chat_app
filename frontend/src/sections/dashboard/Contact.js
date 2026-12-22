@@ -152,8 +152,10 @@ const Contact = () => {
 
   React.useEffect(() => {
     const handleMuteChange = (e) => {
-      if (e.detail?.conversation_id?.toString() === activeConvId?.toString()) {
-        setIsMuted(e.detail.isMuted);
+      if (e.detail?.bulk) {
+        setIsMuted(isConversationMuted(activeConvId));
+      } else if (e.detail?.conversation_id?.toString() === activeConvId?.toString()) {
+        setIsMuted(Boolean(e.detail.isMuted));
       }
     };
     window.addEventListener("conversation_mute_changed", handleMuteChange);
@@ -238,9 +240,11 @@ const Contact = () => {
             height: "100%",
             position: "relative",
             flexGrow: 1,
-            overflow: "scroll",
+            overflowY: "auto",
+            px: { xs: 2, sm: 3 },
+            pt: 3,
+            pb: 1,
           }}
-          p={3}
           spacing={3}
         >
           <Stack alignItems="center" direction="row" spacing={2}>
@@ -472,7 +476,7 @@ const Contact = () => {
             </Stack>
           </Stack>
           <Divider />
-          <Stack direction="row" alignItems={"center"} spacing={2}>
+          <Stack direction="row" alignItems={"center"} spacing={2} sx={{ pt: 1 }}>
             <Button
               onClick={() => {
                 setOpenBlock(true);
@@ -494,6 +498,22 @@ const Contact = () => {
               Delete
             </Button>
           </Stack>
+
+          {/* Bottom Safe Area Spacer: guarantees Block & Delete never merge with mobile gesture navigation bar */}
+          <Box
+            sx={{
+              width: "100%",
+              height: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 36px)",
+                md: "16px",
+              },
+              minHeight: {
+                xs: "calc(max(var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 36px)",
+                md: "16px",
+              },
+              flexShrink: 0,
+            }}
+          />
         </Stack>
       </Stack>
       {openBlock && <BlockDialog open={openBlock} handleClose={handleCloseBlock} />}
