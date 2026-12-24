@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Delete Account &amp; Data — Trackon</title>
+    <meta
+      name="description"
+      content="Request deletion of your Trackon account and associated personal data. Developer: Rudraksh Paliwal."
+    />
+    <style>
+      :root {
+        --bg: #0f1419;
+        --card: #161c24;
+        --card-border: rgba(255, 255, 255, 0.08);
+        --text: #f4f6f8;
+        --muted: #b0bcc8;
+        --accent: #00a884;
+        --accent-hover: #00c49a;
+        --warning-bg: rgba(245, 158, 11, 0.1);
+        --warning-border: rgba(245, 158, 11, 0.3);
+        --danger-soft: rgba(239, 68, 68, 0.12);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 32px 16px 48px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          "Helvetica Neue", Arial, sans-serif;
+        background: radial-gradient(
+            circle at top right,
+            rgba(0, 168, 132, 0.14),
+            transparent 40%
+          ),
+          var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+
+      .container {
+        max-width: 760px;
+        margin: 0 auto;
+        background: var(--card);
+        border: 1px solid var(--card-border);
+        border-radius: 16px;
+        padding: 32px 28px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+
+      .brand img {
+        width: 44px;
+        height: 44px;
+        border-radius: 10px;
+        object-fit: cover;
+      }
+
+      .brand-meta {
+        display: flex;
+        flex-direction: column;
+      }
+
+      .brand-name {
+        font-size: 1.25rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+
+      .brand-dev {
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+
+      h1 {
+        font-size: 1.75rem;
+        margin: 8px 0 10px;
+        line-height: 1.25;
+      }
+
+      h2 {
+        font-size: 1.15rem;
+        margin: 28px 0 10px;
+        color: var(--text);
+        border-bottom: 1px solid var(--card-border);
+        padding-bottom: 6px;
+      }
+
+      p,
+      li {
+        color: var(--muted);
+        font-size: 0.96rem;
+      }
+
+      strong {
+        color: var(--text);
+      }
+
+      ol,
+      ul {
+        padding-left: 20px;
+        margin: 8px 0 0;
+      }
+
+      li {
+        margin-bottom: 8px;
+      }
+
+      .cta-box {
+        margin-top: 20px;
+        padding: 18px 20px;
+        border-radius: 12px;
+        background: rgba(0, 168, 132, 0.08);
+        border: 1px solid rgba(0, 168, 132, 0.28);
+      }
+
+      .btn {
+        display: inline-block;
+        margin-top: 12px;
+        padding: 11px 20px;
+        background: var(--accent);
+        color: #0b141a;
+        font-weight: 700;
+        font-size: 0.95rem;
+        text-decoration: none;
+        border-radius: 10px;
+        transition: background 0.15s ease;
+      }
+
+      .btn:hover {
+        background: var(--accent-hover);
+      }
+
+      .note {
+        margin-top: 18px;
+        padding: 14px 16px;
+        border-radius: 10px;
+        background: var(--warning-bg);
+        border: 1px solid var(--warning-border);
+        color: #fde68a;
+        font-size: 0.9rem;
+      }
+
+      .email-pill {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.08);
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.9rem;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 12px;
+        font-size: 0.92rem;
+      }
+
+      th,
+      td {
+        text-align: left;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--card-border);
+        vertical-align: top;
+      }
+
+      th {
+        color: var(--text);
+        font-weight: 700;
+        background: rgba(255, 255, 255, 0.03);
+      }
+
+      td {
+        color: var(--muted);
+      }
+
+      footer {
+        margin-top: 32px;
+        padding-top: 16px;
+        border-top: 1px solid var(--card-border);
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+
+      a {
+        color: var(--accent);
+      }
+
+      @media (max-width: 520px) {
+        .container {
+          padding: 24px 18px;
+        }
+        h1 {
+          font-size: 1.45rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <div class="brand">
+        <img src="/logo192.png" alt="Trackon logo" />
+        <div class="brand-meta">
+          <span class="brand-name">Trackon</span>
+          <span class="brand-dev">Developed by Rudraksh Paliwal &middot; Package: com.trackon.app</span>
+        </div>
+      </div>
+
+      <h1>Account &amp; Data Deletion Request</h1>
+      <p>
+        This page explains how users of the <strong>Trackon</strong> messaging
+        and calling app (published on Google Play by
+        <strong>Rudraksh Paliwal</strong>) can request permanent deletion of
+        their account and associated personal data.
+      </p>
+
+      <h2>How to Request Account Deletion</h2>
+      <ol>
+        <li>
+          Send an email from the <strong>same email address registered</strong>
+          with your Trackon account to
+          <span class="email-pill">rudrakshp78@gmail.com</span>.
+        </li>
+        <li>
+          Use the subject line:
+          <strong>Delete My Trackon Account</strong>.
+        </li>
+        <li>
+          In the message body, include your <strong>display name</strong> (or
+          registered email address) and confirm that you want your Trackon
+          account permanently deleted.
+        </li>
+        <li>
+          We verify ownership using your registered email address and process
+          deletion requests within <strong>7 business days</strong>, sending a
+          confirmation email once complete.
+        </li>
+      </ol>
+
+      <div class="cta-box">
+        <p style="margin: 0; color: var(--text);">
+          <strong>Ready to submit a request?</strong> Click below to open a
+          pre-filled email in your mail app:
+        </p>
+        <a
+          class="btn"
+          href="mailto:rudrakshp78@gmail.com?subject=Delete%20My%20Trackon%20Account&body=Hello%20Trackon%20Support%2C%0A%0APlease%20permanently%20delete%20my%20Trackon%20account%20and%20associated%20data.%0A%0ARegistered%20email%3A%20%0ADisplay%20name%3A%20%0A%0AThank%20you."
+        >
+          Email Deletion Request
+        </a>
+      </div>
+
+      <h2>Data Deletion &amp; Retention Summary</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Action</th>
+            <th>Retention Period</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <strong>Account &amp; Profile Data</strong><br />
+              Name, email address, password hash, avatar photo, bio/about,
+              profile links, audience profiles, privacy settings, and blocked
+              users list.
+            </td>
+            <td>Permanently deleted</td>
+            <td>Removed from active databases within 7 business days</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Messages, Media &amp; Attachments</strong><br />
+              Direct messages, scheduled messages, shared images, videos, voice
+              notes, audio files, documents, and location cards stored for your
+              account.
+            </td>
+            <td>Permanently deleted from your account</td>
+            <td>
+              Removed from active databases within 7 business days (see note
+              below for other participants' chat copies)
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Contacts, Groups &amp; Calls</strong><br />
+              Friendships, friend requests, group memberships, call logs, and
+              call links associated with your account.
+            </td>
+            <td>Permanently deleted / disassociated</td>
+            <td>Within 7 business days</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Statuses, Stickers &amp; Sessions</strong><br />
+              Status updates, highlights, mood notes, custom stickers, active
+              login tokens, and linked device pairing sessions.
+            </td>
+            <td>Permanently deleted</td>
+            <td>Within 7 business days</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Backups &amp; Security Logs</strong><br />
+              Encrypted database/server backups and minimal operational or abuse
+              prevention logs.
+            </td>
+            <td>Retained temporarily, then automatically purged</td>
+            <td><strong>Purged within 30 days</strong></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="note">
+        <strong>Please note:</strong> Copies of messages you previously sent in
+        conversations with other users may remain visible in those recipients'
+        chat history until they delete them. All active account data is
+        permanently deleted upon completion of your request, and all backups and
+        logs are automatically purged within <strong>30 days</strong>.
+      </div>
+
+      <h2>Partial Data Deletion Requests</h2>
+      <p>
+        If you would like specific data deleted without deleting your entire
+        Trackon account (for example, specific uploaded media, statuses, or
+        profile details), email
+        <a href="mailto:rudrakshp78@gmail.com">rudrakshp78@gmail.com</a> with
+        the subject <strong>Trackon Data Deletion Request</strong> and describe
+        the data you want removed.
+      </p>
+
+      <h2>Contact</h2>
+      <p>
+        <strong>App:</strong> Trackon (<code>com.trackon.app</code>)<br />
+        <strong>Developer:</strong> Rudraksh Paliwal<br />
+        <strong>Email:</strong>
+        <a href="mailto:rudrakshp78@gmail.com">rudrakshp78@gmail.com</a>
+      </p>
+
+      <footer>
+        Last updated: December 24, 2026 &middot; This page is publicly
+        accessible without signing in to Trackon.
+      </footer>
+    </main>
+  </body>
+</html>
