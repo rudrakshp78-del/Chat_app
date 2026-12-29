@@ -559,7 +559,7 @@ exports.login = catchAsync(async (req, res) => {
   }
 
   const query = isEmailInput ? { email: rawId.toLowerCase() } : { phone: normalizedPhone };
-  const user = await User.findOne(query).select("+password +security.tokenVersion moderationBanned activeSessions");
+  const user = await User.findOne(query).select("+password +security.tokenVersion");
 
   const passwordValid = user && user.password
     ? await user.correctPassword(password, user.password)
@@ -683,7 +683,7 @@ exports.socialLogin = catchAsync(async (req, res) => {
   }
 
   const normalizedEmail = String(info.email).trim().toLowerCase();
-  let user = await User.findOne({ email: normalizedEmail }).select("+security.tokenVersion moderationBanned activeSessions");
+  let user = await User.findOne({ email: normalizedEmail }).select("+security.tokenVersion");
 
   const safeGoogleAvatar =
     typeof info.picture === "string" && isSafeHttpUrl(info.picture) && info.picture.startsWith("https://")
@@ -750,7 +750,7 @@ exports.protect = catchAsync(async (req, res, next) => {
   }
 
   const this_user = await User.findById(decoded.userId).select(
-    "+passwordChangedAt +security.tokenVersion moderationBanned"
+    "+passwordChangedAt +security.tokenVersion"
   );
   if (!this_user) {
     return res.status(401).json({
@@ -827,7 +827,7 @@ exports.refreshToken = catchAsync(async (req, res) => {
   }
 
   const user = await User.findById(decoded.userId).select(
-    "+passwordChangedAt +security.tokenVersion moderationBanned"
+    "+passwordChangedAt +security.tokenVersion"
   );
   if (!user || !user.verified) {
     return res.status(401).json({ status: "error", message: "User no longer exists" });
