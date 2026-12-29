@@ -17,6 +17,9 @@ const chatMessageSchema = new mongoose.Schema(
     to: { type: mongoose.Schema.ObjectId, ref: "User", required: true },
     type: { type: String, default: "Text" },
     text: { type: String, default: "" },
+    textHash: { type: String, default: "" },
+    hashAlgorithm: { type: String, default: "" },
+    atRestEncrypted: { type: Boolean, default: false },
     file: { type: String, default: "" },
     fileName: { type: String, default: "" },
     duration: { type: Number, default: 0 },
@@ -39,6 +42,16 @@ const chatMessageSchema = new mongoose.Schema(
 chatMessageSchema.index({ conversationId: 1, createdAt: -1 });
 chatMessageSchema.index({ from: 1, to: 1, createdAt: -1 });
 chatMessageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, sparse: true });
-chatMessageSchema.index({ text: "text", fileName: "text" });
+chatMessageSchema.index({ fileName: "text" });
+
+const { attachModerationDbGuard } = require("../utils/moderationService");
+attachModerationDbGuard(chatMessageSchema, {
+  fields: ["text", "fileName", "transcript"],
+  surface: "db_guard",
+});
+const { attachMessageCryptoHooks } = require("../utils/messageCrypto");
+attachMessageCryptoHooks(chatMessageSchema, {
+  fields: ["text"],
+});
 
 module.exports = mongoose.model("ChatMessage", chatMessageSchema);

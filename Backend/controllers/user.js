@@ -23,6 +23,22 @@ const {
   computeCallDurationSeconds,
   syncUnloggedCallsToChat,
 } = require("../utils/callHistory");
+const {
+  DEFAULT_AUDIENCE_CIRCLES,
+  AUDIENCE_USER_SELECT,
+  MAX_AUDIENCE_CIRCLES,
+  MAX_LINKS_PER_CIRCLE,
+  slugifyCircleKey,
+  isDefaultCircleKey,
+  buildOwnerAudiencePayload,
+  resolveProfileForViewer,
+  sanitizeParticipantForViewer,
+  emitProfileRefreshToViewers,
+  collectAudienceMemberIds,
+} = require("../utils/audienceProfile");
+const { buildDiscoverableUserQuery } = require("../utils/userDiscoveryFilter");
+const { enforceContentModeration } = require("../utils/moderationService");
+const { decryptMessageForClient } = require("../utils/messageCrypto");
 
 exports.updateMe = async (req, res, next) => {
   try {
@@ -63,10 +79,12 @@ exports.updateMe = async (req, res, next) => {
       filteredBody.links = filteredBody.links
         .slice(0, 10)
         .map((l) => {
-          if (typeof l === "string") return isSafeHttpUrl(l) ? l.trim() : null;
+          if (typeof l === "string") {
+            return isSafeHttpUrl(l) ? { title: "", url: l.trim().slice(0, 500) } : null;
+          }
           if (l && typeof l === "object" && isSafeHttpUrl(l.url)) {
             return {
-              label: String(l.label || "").trim().slice(0, 40),
+              title: String(l.title || l.label || "").trim().slice(0, 40),
               url: String(l.url).trim().slice(0, 500),
             };
           }
@@ -75,11 +93,52 @@ exports.updateMe = async (req, res, next) => {
         .filter(Boolean);
     }
 
+    const avatarIsDataImg =
+      typeof filteredBody.avatar === "string" &&
+      filteredBody.avatar.trim().toLowerCase().startsWith("data:image/");
+    if (
+      filteredBody.firstName ||
+      filteredBody.lastName ||
+      filteredBody.about ||
+      avatarIsDataImg ||
+      (Array.isArray(filteredBody.links) && filteredBody.links.length > 0)
+    ) {
+      const linkTexts = Array.isArray(filteredBody.links)
+        ? filteredBody.links.flatMap((l) => [l?.title, l?.url].filter(Boolean))
+        : [];
+      const profileMod = await enforceContentModeration({
+        userId: user._id,
+        surface: "user_profile",
+        contentType: avatarIsDataImg ? "mixed" : "text",
+        text: [filteredBody.firstName, filteredBody.lastName, filteredBody.about].filter(Boolean).join(" "),
+        extraTexts: linkTexts,
+        media: avatarIsDataImg ? filteredBody.avatar : "",
+        skipBurstCheck: true,
+      });
+      if (!profileMod.allowed) {
+        return res.status(400).json({
+          status: "error",
+          code: "CONTENT_BLOCKED",
+          category: profileMod.category,
+          message: profileMod.reason,
+        });
+      }
+    }
+
     const updated_user = await User.findByIdAndUpdate(user._id, filteredBody, {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
       validateModifiedOnly: true,
     });
+
+    const io = req.app?.get("io");
+    if (io && updated_user) {
+      const viewerIds = [
+        ...(updated_user.friends || []).map(String),
+        ...collectAudienceMemberIds(updated_user),
+      ];
+      emitProfileRefreshToViewers(io, updated_user, viewerIds);
+    }
 
     res.status(200).json({
       status: "success",
@@ -88,10 +147,7 @@ exports.updateMe = async (req, res, next) => {
     });
   } catch (err) {
     console.error("updateMe error:", err);
-    res.status(500).json({
-      status: "error",
-      message: err.message,
-    });
+    return next(err);
   }
 };
 
@@ -116,29 +172,13 @@ const fetchDirectConversationsForUser = async (currentUserId) => {
     )
       .populate(
         "participants",
-        "firstName lastName _id status lastSeen avatar about links privacy friends blocked_users"
+        `firstName lastName _id status lastSeen avatar about links privacy friends blocked_users ${AUDIENCE_USER_SELECT}`
       )
       .lean();
 
-    // Enforce privacy.lastSeen / privacy.profilePhoto / privacy.about & stop exposing emails
-    const sanitizeParticipant = (p) => {
-      if (!p || String(p._id) === uidStr) return p;
-      const isFriend = (p.friends || []).some((fid) => String(fid) === uidStr);
-      const priv = p.privacy || {};
-      const canSee = (setting) =>
-        !setting || setting === "Everyone" || (setting === "My Contacts" && isFriend);
-      const safe = {
-        _id: p._id,
-        firstName: p.firstName,
-        lastName: p.lastName,
-        links: p.links || [],
-        status: canSee(priv.lastSeen) ? p.status : "Offline",
-        lastSeen: canSee(priv.lastSeen) ? p.lastSeen : null,
-        avatar: canSee(priv.profilePhoto) ? p.avatar : "",
-        about: canSee(priv.about) ? p.about : "",
-      };
-      return safe;
-    };
+    // Enforce audience profile overrides + privacy.lastSeen / privacy.profilePhoto / privacy.about & stop exposing emails
+    const sanitizeParticipant = (p) =>
+      sanitizeParticipantForViewer(p, uidStr, { respectPrivacy: true });
 
     // Filter out messages that were deleted for this user
     return existing_conversations
@@ -147,14 +187,16 @@ const fetchDirectConversationsForUser = async (currentUserId) => {
           ? convObj.participants.map(sanitizeParticipant)
           : [];
         const allMsgs = Array.isArray(convObj.messages)
-          ? convObj.messages.filter((msg) => {
-              if (msg.deleted_for && Array.isArray(msg.deleted_for)) {
-                return !msg.deleted_for.some(
-                  (uid) => (uid?._id || uid)?.toString() === uidStr
-                );
-              }
-              return true;
-            })
+          ? convObj.messages
+              .filter((msg) => {
+                if (msg.deleted_for && Array.isArray(msg.deleted_for)) {
+                  return !msg.deleted_for.some(
+                    (uid) => (uid?._id || uid)?.toString() === uidStr
+                  );
+                }
+                return true;
+              })
+              .map(decryptMessageForClient)
           : [];
 
         const lastMessage =
@@ -210,7 +252,7 @@ const fetchDirectConversationsForUser = async (currentUserId) => {
 
 exports.fetchDirectConversationsForUser = fetchDirectConversationsForUser;
 
-exports.getDirectConversations = async (req, res) => {
+exports.getDirectConversations = async (req, res, next) => {
   try {
     const conversations = await fetchDirectConversationsForUser(req.user._id);
     res.status(200).json({
@@ -219,10 +261,7 @@ exports.getDirectConversations = async (req, res) => {
     });
   } catch (err) {
     console.error("getDirectConversations error:", err);
-    res.status(500).json({
-      status: "error",
-      message: err.message,
-    });
+    return next(err);
   }
 };
 
@@ -231,7 +270,7 @@ exports.getUsers = async (req, res, next) => {
     const uid = req.user._id;
     const friendIds = Array.isArray(req.user.friends) ? req.user.friends : [];
     const myBlocked = Array.isArray(req.user.blocked_users) ? req.user.blocked_users : [];
-    const limit = Math.min(Number(req.query.limit) || 100, 200);
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 100, 200));
 
     const [blockedMeUsers, pendingRequests] = await Promise.all([
       User.find({ blocked_users: uid }).select("_id").lean(),
@@ -256,22 +295,23 @@ exports.getUsers = async (req, res, next) => {
       uid,
     ];
 
-    const remaining_users = await User.find({
-      verified: true,
-      _id: { $nin: excludeIds },
-    })
-      .select("firstName lastName _id status avatar privacy friends")
+    const remaining_users = await User.find(
+      buildDiscoverableUserQuery({
+        _id: { $nin: excludeIds },
+      })
+    )
+      .select(`firstName lastName _id status avatar privacy friends ${AUDIENCE_USER_SELECT}`)
       .limit(limit)
       .lean();
 
     const safeUsers = remaining_users.map((u) => {
-      const priv = u.privacy || {};
+      const resolved = resolveProfileForViewer(u, uid, { respectPrivacy: true });
       return {
-        _id: u._id,
-        firstName: u.firstName,
-        lastName: u.lastName,
-        status: priv.lastSeen === "Everyone" || !priv.lastSeen ? u.status : "Offline",
-        avatar: priv.profilePhoto === "Everyone" || !priv.profilePhoto ? u.avatar : "",
+        _id: resolved._id,
+        firstName: resolved.firstName,
+        lastName: resolved.lastName,
+        status: resolved.status,
+        avatar: resolved.avatar,
       };
     });
 
@@ -294,7 +334,7 @@ exports.getAllVerifiedUsers = async (req, res, next) => {
     const uid = req.user._id;
     const friendIds = Array.isArray(req.user.friends) ? req.user.friends : [];
     const myBlocked = Array.isArray(req.user.blocked_users) ? req.user.blocked_users : [];
-    const limit = Math.min(Number(req.query.limit) || 100, 200);
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 100, 200));
 
     const blockedMeUsers = await User.find({ blocked_users: uid }).select("_id").lean();
     const excludeIds = [
@@ -304,22 +344,23 @@ exports.getAllVerifiedUsers = async (req, res, next) => {
       uid,
     ];
 
-    const users = await User.find({
-      verified: true,
-      _id: { $nin: excludeIds },
-    })
-      .select("firstName lastName _id status avatar privacy")
+    const users = await User.find(
+      buildDiscoverableUserQuery({
+        _id: { $nin: excludeIds },
+      })
+    )
+      .select(`firstName lastName _id status avatar privacy friends ${AUDIENCE_USER_SELECT}`)
       .limit(limit)
       .lean();
 
     const safeUsers = users.map((u) => {
-      const priv = u.privacy || {};
+      const resolved = resolveProfileForViewer(u, uid, { respectPrivacy: true });
       return {
-        _id: u._id,
-        firstName: u.firstName,
-        lastName: u.lastName,
-        status: priv.lastSeen === "Everyone" || !priv.lastSeen ? u.status : "Offline",
-        avatar: priv.profilePhoto === "Everyone" || !priv.profilePhoto ? u.avatar : "",
+        _id: resolved._id,
+        firstName: resolved.firstName,
+        lastName: resolved.lastName,
+        status: resolved.status,
+        avatar: resolved.avatar,
       };
     });
 
@@ -344,7 +385,10 @@ exports.getRequests = async (req, res, next) => {
     const friendSet = new Set((req.user.friends || []).map(String));
 
     const requests = await FriendRequest.find({ recipient: uid })
-      .populate("sender", "_id firstName lastName status avatar verified blocked_users")
+      .populate(
+        "sender",
+        `_id firstName lastName status avatar verified blocked_users privacy friends ${AUDIENCE_USER_SELECT}`
+      )
       .lean();
 
     const safeRequests = requests
@@ -355,18 +399,21 @@ exports.getRequests = async (req, res, next) => {
         if ((r.sender.blocked_users || []).some((b) => String(b) === String(uid))) return false;
         return true;
       })
-      .map((r) => ({
-        _id: r._id,
-        sender: {
-          _id: r.sender._id,
-          firstName: r.sender.firstName,
-          lastName: r.sender.lastName,
-          status: r.sender.status,
-          avatar: r.sender.avatar,
-        },
-        recipient: r.recipient,
-        createdAt: r.createdAt,
-      }));
+      .map((r) => {
+        const resolved = resolveProfileForViewer(r.sender, uid, { respectPrivacy: true });
+        return {
+          _id: r._id,
+          sender: {
+            _id: resolved._id,
+            firstName: resolved.firstName,
+            lastName: resolved.lastName,
+            status: resolved.status,
+            avatar: resolved.avatar,
+          },
+          recipient: r.recipient,
+          createdAt: r.createdAt,
+        };
+      });
 
     res.status(200).json({
       status: "success",
@@ -387,7 +434,10 @@ exports.getfriends = async (req, res, next) => {
     const myBlockedSet = new Set((req.user.blocked_users || []).map(String));
     const this_user = await User.findById(req.user._id)
       .select("friends")
-      .populate("friends", "_id firstName lastName status avatar privacy blocked_users")
+      .populate(
+        "friends",
+        `_id firstName lastName status avatar privacy friends blocked_users ${AUDIENCE_USER_SELECT}`
+      )
       .lean();
 
     const safeFriends = (this_user?.friends || [])
@@ -397,13 +447,16 @@ exports.getfriends = async (req, res, next) => {
         if ((f.blocked_users || []).some((b) => String(b) === String(req.user._id))) return false;
         return true;
       })
-      .map((f) => ({
-        _id: f._id,
-        firstName: f.firstName,
-        lastName: f.lastName,
-        status: f.privacy?.lastSeen === "Nobody" ? "Offline" : f.status,
-        avatar: f.privacy?.profilePhoto === "Nobody" ? "" : f.avatar,
-      }));
+      .map((f) => {
+        const resolved = resolveProfileForViewer(f, req.user._id, { respectPrivacy: true });
+        return {
+          _id: resolved._id,
+          firstName: resolved.firstName,
+          lastName: resolved.lastName,
+          status: resolved.status,
+          avatar: resolved.avatar,
+        };
+      });
 
     res.status(200).json({
       status: "success",
@@ -453,7 +506,7 @@ async function initiateCall(req, res, callType) {
 
   const [from_user, resolved] = await Promise.all([
     User.findById(fromIdStr)
-      .select("_id firstName lastName avatar status blocked_users")
+      .select(`_id firstName lastName avatar status blocked_users privacy friends ${AUDIENCE_USER_SELECT}`)
       .lean(),
     resolveCallRecipient(fromIdStr, toIdInput),
   ]);
@@ -496,8 +549,9 @@ async function initiateCall(req, res, callType) {
   });
 
   const roomID = newCall._id.toString();
-  const safeFromUser = pickSafeUser(from_user);
-  const safeToUser = pickSafeUser(to_user);
+  const safeFromUserForRecipient = pickSafeUser(resolveProfileForViewer(from_user, targetTo));
+  const safeFromUserSelf = pickSafeUser(from_user);
+  const safeToUserForCaller = pickSafeUser(resolveProfileForViewer(to_user, fromIdStr));
 
   // Proactively notify recipient immediately via Socket.IO + FCM Push
   const io = req.app?.get("io");
@@ -507,8 +561,8 @@ async function initiateCall(req, res, callType) {
     roomID,
     fromUserId: fromIdStr,
     toUserId: targetTo,
-    fromUser: safeFromUser,
-    toUser: safeToUser,
+    fromUser: from_user,
+    toUser: to_user,
   }).catch((err) =>
     console.warn(`Proactive ${callType} call notify warning:`, err?.message || err)
   );
@@ -521,10 +575,10 @@ async function initiateCall(req, res, callType) {
       streamID: targetTo.toString(),
       userID: fromIdStr,
       userName:
-        `${safeFromUser?.firstName || ""} ${safeFromUser?.lastName || ""}`.trim() ||
+        `${safeFromUserSelf?.firstName || ""} ${safeFromUserSelf?.lastName || ""}`.trim() ||
         "User",
-      from_user: safeFromUser,
-      to_user: safeToUser,
+      from_user: safeFromUserSelf,
+      to_user: safeToUserForCaller,
     },
   });
 }
@@ -558,74 +612,76 @@ exports.declineCall = async (req, res, next) => {
     const currentUserId = req.user?._id?.toString();
     const roomID = extractIdString(req.body?.room_id || req.body?.roomID || req.body?.call_id);
     const callType = req.body?.call_type === "video" || req.body?.callType === "video" ? "video" : "audio";
-    const callerId = extractIdString(req.body?.caller_id || req.body?.callerId || req.body?.to);
+
+    if (!roomID || !mongoose.Types.ObjectId.isValid(roomID)) {
+      return res.status(400).json({ status: "error", message: "Valid roomID is required" });
+    }
 
     const CallModel = callType === "video" ? VideoCall : AudioCall;
     const deniedEvent = callType === "video" ? "video_call_denied" : "audio_call_denied";
 
-    let call = null;
     const io = req.app?.get("io");
-    if (roomID && mongoose.Types.ObjectId.isValid(roomID)) {
-      const existingCall = await CallModel.findById(roomID).select("participants from to").lean();
-      if (!existingCall) {
-        return res.status(404).json({ status: "error", message: "Call not found" });
-      }
-      const isParticipant =
-        String(existingCall.from) === currentUserId ||
-        String(existingCall.to) === currentUserId ||
-        (existingCall.participants || []).some((p) => String(p) === currentUserId);
-      if (!isParticipant) {
-        return res.status(403).json({ status: "error", message: "Not authorized for this call" });
-      }
+    const existingCall = await CallModel.findById(roomID).select("participants from to").lean();
+    if (!existingCall) {
+      return res.status(404).json({ status: "error", message: "Call not found" });
+    }
+    const isParticipant =
+      String(existingCall.from) === currentUserId ||
+      String(existingCall.to) === currentUserId ||
+      (existingCall.participants || []).some((p) => String(p) === currentUserId);
+    if (!isParticipant) {
+      return res.status(403).json({ status: "error", message: "Not authorized for this call" });
+    }
 
+    let call = await CallModel.findOneAndUpdate(
+      { _id: roomID, status: { $ne: "Ended" }, verdict: "Accepted" },
+      { $set: { status: "Ended", endedAt: Date.now() } },
+      { returnDocument: "after" }
+    ).lean();
+
+    if (!call) {
       call = await CallModel.findOneAndUpdate(
-        { _id: roomID, status: { $ne: "Ended" }, verdict: "Accepted" },
-        { $set: { status: "Ended", endedAt: Date.now() } },
-        { new: true }
-      ).lean();
-
-      if (!call) {
-        call = await CallModel.findOneAndUpdate(
-          { _id: roomID, status: { $ne: "Ended" } },
-          {
-            $set: {
-              verdict: "Denied",
-              status: "Ended",
-              endedAt: Date.now(),
-            },
+        { _id: roomID, status: { $ne: "Ended" } },
+        {
+          $set: {
+            verdict: "Denied",
+            status: "Ended",
+            endedAt: Date.now(),
           },
-          { new: true }
-        ).lean();
-      }
+        },
+        { returnDocument: "after" }
+      ).lean();
+    }
 
-      if (!call) {
-        call = await CallModel.findById(roomID).lean();
-      }
+    if (!call) {
+      call = await CallModel.findById(roomID).lean();
+    }
 
-      if (call && !call.chatLogged) {
-        await recordCallHistoryToChat({ io, callDoc: call, callType });
-      }
+    if (call && !call.chatLogged) {
+      await recordCallHistoryToChat({ io, callDoc: call, callType });
     }
 
     const payload = {
       roomID,
       call_id: roomID,
       from: currentUserId,
-      to: callerId || call?.from?.toString(),
-      streamID: callerId || call?.from?.toString(),
+      to: existingCall.from?.toString(),
+      streamID: existingCall.from?.toString(),
     };
 
     if (io && roomID) {
       io.to(`call_${roomID}`).emit(deniedEvent, payload);
     }
 
+    // Derive recipients strictly from call DB record — never trust req.body.caller_id
     const participantIds = new Set();
-    if (call && Array.isArray(call.participants)) {
-      call.participants.forEach((p) => {
+    if (Array.isArray(existingCall.participants)) {
+      existingCall.participants.forEach((p) => {
         if (p) participantIds.add(p.toString());
       });
     }
-    if (callerId) participantIds.add(callerId);
+    if (existingCall.from) participantIds.add(existingCall.from.toString());
+    if (existingCall.to) participantIds.add(existingCall.to.toString());
 
     for (const pid of participantIds) {
       if (io) {
@@ -639,31 +695,34 @@ exports.declineCall = async (req, res, next) => {
     });
   } catch (err) {
     console.error("declineCall error:", err);
-    return res.status(500).json({
-      status: "error",
-      message: err?.message || "Failed to decline call",
-    });
+    return next(err);
   }
 };
 
 exports.generateZegoToken = async (req, res, next) => {
   try {
-    const appId = parseInt(process.env.ZEGO_APP_ID, 10);
-    const serverSecret = process.env.ZEGO_SERVER_SECRET;
+    const rawAppId = String(process.env.ZEGO_APP_ID || "").trim();
+    const serverSecret = String(process.env.ZEGO_SERVER_SECRET || "").trim();
 
-    if (!appId || !serverSecret) {
+    if (!/^\d+$/.test(rawAppId) || !serverSecret) {
       return res.status(500).json({
         status: "error",
         message: "Calling service is temporarily unconfigured",
       });
     }
+    const appId = Number(rawAppId);
+    const effectiveTimeInSeconds = 1800; // 30 minutes
+    const rawRoomId = typeof req.body?.room_id === "string" ? req.body.room_id.trim() : "";
+    const payload =
+      rawRoomId && /^[a-zA-Z0-9_-]{1,64}$/.test(rawRoomId)
+        ? JSON.stringify({
+            room_id: rawRoomId,
+            privilege: { 1: 1, 2: 1 },
+            stream_id_list: null,
+          })
+        : "";
 
-    const effectiveTimeInSeconds = 7200; // 2 hours valid (secure session duration)
-    const payload = "";
-
-    // SECURITY: Authenticated user identifier only
     const userIdentifier = req.user._id.toString();
-
     const token = generateToken04(
       appId,
       userIdentifier,
@@ -678,33 +737,43 @@ exports.generateZegoToken = async (req, res, next) => {
     });
   } catch (err) {
     console.error("generateZegoToken error:", err);
-    res.status(500).json({
-      status: "error",
-      message: err.message,
-    });
+    return next(err);
   }
 };
 
 exports.getTurnCredentials = async (req, res, next) => {
   try {
     const turnServers = [];
-    if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_PASSWORD) {
+    if (process.env.TURN_URL && process.env.TURN_SECRET) {
+      // Short-lived time-limited HMAC-SHA1 coturn REST API credentials (expires in 1 hour)
+      const ttlSec = 3600;
+      const expiry = Math.floor(Date.now() / 1000) + ttlSec;
+      const username = `${expiry}:${req.user._id.toString()}`;
+      const credential = require("crypto")
+        .createHmac("sha1", process.env.TURN_SECRET.trim())
+        .update(username)
+        .digest("base64");
+      turnServers.push({
+        urls: process.env.TURN_URL.split(",").map((u) => u.trim()).filter(Boolean),
+        username,
+        credential,
+      });
+    } else if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_PASSWORD) {
       turnServers.push({
         urls: process.env.TURN_URL.split(",").map((u) => u.trim()).filter(Boolean),
         username: process.env.TURN_USERNAME,
         credential: process.env.TURN_PASSWORD,
       });
     }
-    // No hardcoded public openrelayproject credentials! Configure TURN_URL/TURN_USERNAME/TURN_PASSWORD in config.env.
 
     return res.status(200).json({
       status: "success",
-      iceServers: turnServers
+      iceServers: turnServers,
     });
   } catch (err) {
     return res.status(500).json({
       status: "error",
-      message: "Failed to fetch TURN credentials"
+      message: "Failed to fetch TURN credentials",
     });
   }
 };
@@ -722,12 +791,12 @@ exports.getCallLogs = async (req, res, next) => {
 
     const [audio_calls, video_calls] = await Promise.all([
       AudioCall.find(callFilter)
-        .populate("from to", "firstName lastName avatar status")
+        .populate("from to", `firstName lastName avatar status privacy friends ${AUDIENCE_USER_SELECT}`)
         .sort({ startedAt: -1 })
         .limit(150)
         .lean(),
       VideoCall.find(callFilter)
-        .populate("from to", "firstName lastName avatar status")
+        .populate("from to", `firstName lastName avatar status privacy friends ${AUDIENCE_USER_SELECT}`)
         .sort({ startedAt: -1 })
         .limit(150)
         .lean(),
@@ -748,8 +817,16 @@ exports.getCallLogs = async (req, res, next) => {
             endedAt: c.endedAt || new Date(startedMs + 40000),
           }
         : c;
+      const safeFrom = normalized.from
+        ? pickSafeUser(resolveProfileForViewer(normalized.from, user_id, { respectPrivacy: true }))
+        : normalized.from;
+      const safeTo = normalized.to
+        ? pickSafeUser(resolveProfileForViewer(normalized.to, user_id, { respectPrivacy: true }))
+        : normalized.to;
       return {
         ...normalized,
+        from: safeFrom,
+        to: safeTo,
         callType,
         duration: computeCallDurationSeconds(normalized),
       };
@@ -768,10 +845,7 @@ exports.getCallLogs = async (req, res, next) => {
     });
   } catch (err) {
     console.error("getCallLogs error:", err);
-    res.status(500).json({
-      status: "error",
-      message: err.message,
-    });
+    return next(err);
   }
 };
 
@@ -819,41 +893,40 @@ exports.getChatCallHistory = async (req, res, next) => {
 
     const [audioCalls, videoCalls] = await Promise.all([
       AudioCall.find(pairFilter)
-        .populate("from to", "firstName lastName avatar status")
+        .populate("from to", `firstName lastName avatar status privacy friends ${AUDIENCE_USER_SELECT}`)
         .sort({ startedAt: -1 })
         .limit(100)
         .lean(),
       VideoCall.find(pairFilter)
-        .populate("from to", "firstName lastName avatar status")
+        .populate("from to", `firstName lastName avatar status privacy friends ${AUDIENCE_USER_SELECT}`)
         .sort({ startedAt: -1 })
         .limit(100)
         .lean(),
     ]);
 
+    const resolveCallDoc = (c, callType) => ({
+      ...c,
+      from: c.from ? pickSafeUser(resolveProfileForViewer(c.from, currentUserId, { respectPrivacy: true })) : c.from,
+      to: c.to ? pickSafeUser(resolveProfileForViewer(c.to, currentUserId, { respectPrivacy: true })) : c.to,
+      callType,
+      duration: computeCallDurationSeconds(c),
+    });
+
     const history = [
-      ...audioCalls.map((c) => ({
-        ...c,
-        callType: "audio",
-        duration: computeCallDurationSeconds(c),
-      })),
-      ...videoCalls.map((c) => ({
-        ...c,
-        callType: "video",
-        duration: computeCallDurationSeconds(c),
-      })),
+      ...audioCalls.map((c) => resolveCallDoc(c, "audio")),
+      ...videoCalls.map((c) => resolveCallDoc(c, "video")),
     ].sort((a, b) => new Date(b.startedAt) - new Date(a.startedAt));
 
     return res.status(200).json({
       status: "success",
       data: history,
-      otherUser: toUser ? pickSafeUser(toUser) : null,
+      otherUser: toUser
+        ? pickSafeUser(resolveProfileForViewer(toUser, currentUserId, { respectPrivacy: true }))
+        : null,
     });
   } catch (err) {
     console.error("getChatCallHistory error:", err);
-    return res.status(500).json({
-      status: "error",
-      message: err.message,
-    });
+    return next(err);
   }
 };
 
@@ -885,7 +958,7 @@ exports.blockUser = async (req, res, next) => {
     res.status(200).json({ status: "success", message: "User blocked successfully" });
   } catch (err) {
     console.error("blockUser error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -901,7 +974,7 @@ exports.unblockUser = async (req, res, next) => {
     res.status(200).json({ status: "success", message: "User unblocked successfully" });
   } catch (err) {
     console.error("unblockUser error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -930,7 +1003,7 @@ exports.removeFriend = async (req, res, next) => {
     res.status(200).json({ status: "success", message: "Friend removed successfully" });
   } catch (err) {
     console.error("removeFriend error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -944,7 +1017,7 @@ exports.rejectFriendRequest = async (req, res, next) => {
     res.status(200).json({ status: "success", message: "Friend request rejected" });
   } catch (err) {
     console.error("rejectFriendRequest error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -958,7 +1031,7 @@ exports.cancelFriendRequest = async (req, res, next) => {
     res.status(200).json({ status: "success", message: "Friend request cancelled" });
   } catch (err) {
     console.error("cancelFriendRequest error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -1016,7 +1089,7 @@ exports.getChatStates = async (req, res) => {
     });
   } catch (err) {
     console.error("getChatStates error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -1041,7 +1114,7 @@ async function toggleUserListChatState(req, res, { fieldName, bodyFlagKey }) {
     nextEnabled
       ? { $addToSet: { [fieldName]: chatId } }
       : { $pull: { [fieldName]: chatId } },
-    { new: true }
+    { returnDocument: "after" }
   )
     .select("archivedChats pinnedChats mutedChats")
     .lean();
@@ -1058,7 +1131,7 @@ async function toggleUserListChatState(req, res, { fieldName, bodyFlagKey }) {
   });
 }
 
-exports.toggleArchiveChat = async (req, res) => {
+exports.toggleArchiveChat = async (req, res, next) => {
   try {
     return await toggleUserListChatState(req, res, {
       fieldName: "archivedChats",
@@ -1066,11 +1139,11 @@ exports.toggleArchiveChat = async (req, res) => {
     });
   } catch (err) {
     console.error("toggleArchiveChat error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
-exports.togglePinChat = async (req, res) => {
+exports.togglePinChat = async (req, res, next) => {
   try {
     return await toggleUserListChatState(req, res, {
       fieldName: "pinnedChats",
@@ -1078,11 +1151,11 @@ exports.togglePinChat = async (req, res) => {
     });
   } catch (err) {
     console.error("togglePinChat error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
-exports.updateMuteChat = async (req, res) => {
+exports.updateMuteChat = async (req, res, next) => {
   try {
     const uid = req.user?._id?.toString();
     const chatId = extractIdString(req.body?.chatId || req.body?.conversation_id);
@@ -1123,7 +1196,7 @@ exports.updateMuteChat = async (req, res) => {
             },
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       )
         .select("archivedChats pinnedChats mutedChats")
         .lean();
@@ -1145,7 +1218,7 @@ exports.updateMuteChat = async (req, res) => {
     });
   } catch (err) {
     console.error("updateMuteChat error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
@@ -1180,7 +1253,7 @@ function formatGroupForClient(doc) {
   };
 }
 
-exports.getGroups = async (req, res) => {
+exports.getGroups = async (req, res, next) => {
   try {
     const uid = req.user?._id;
     const groups = await Group.find({
@@ -1195,11 +1268,11 @@ exports.getGroups = async (req, res) => {
     });
   } catch (err) {
     console.error("getGroups error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
-exports.createGroup = async (req, res) => {
+exports.createGroup = async (req, res, next) => {
   try {
     const uid = req.user?._id;
     const uidStr = uid?.toString();
@@ -1210,6 +1283,29 @@ exports.createGroup = async (req, res) => {
     }
     if (name.length > 64) {
       return res.status(400).json({ status: "error", message: "Group title cannot exceed 64 characters" });
+    }
+
+    const grpAvatarIsData =
+      typeof req.body?.avatar === "string" &&
+      req.body.avatar.trim().toLowerCase().startsWith("data:image/");
+    if (grpAvatarIsData && req.body.avatar.trim().length > 2800000) {
+      return res.status(400).json({ status: "error", message: "Group avatar exceeds 2 MB limit." });
+    }
+    const grpCreateMod = await enforceContentModeration({
+      userId: uid,
+      surface: "group_profile",
+      contentType: grpAvatarIsData ? "mixed" : "text",
+      text: name,
+      media: grpAvatarIsData ? req.body.avatar.trim() : "",
+      skipBurstCheck: true,
+    });
+    if (!grpCreateMod.allowed) {
+      return res.status(400).json({
+        status: "error",
+        code: "CONTENT_BLOCKED",
+        category: grpCreateMod.category,
+        message: grpCreateMod.reason,
+      });
     }
 
     const rawMemberIds = Array.isArray(req.body?.memberIds) ? req.body.memberIds : [];
@@ -1242,10 +1338,8 @@ exports.createGroup = async (req, res) => {
         const gPriv = u.privacy?.groups || "Everyone";
         if (gPriv === "Nobody") return;
         if (gPriv === "My Contacts") {
-          const isMutualOrFriend =
-            creatorFriendsSet.has(cid) ||
-            (u.friends || []).some((f) => String(f) === uidStr);
-          if (!isMutualOrFriend) return;
+          const targetKnowsCreator = (u.friends || []).some((f) => String(f) === uidStr);
+          if (!targetKnowsCreator) return;
         }
         memberIdSet.add(cid);
         const fullName = `${u.firstName || ""} ${u.lastName || ""}`.trim();
@@ -1291,11 +1385,11 @@ exports.createGroup = async (req, res) => {
     });
   } catch (err) {
     console.error("createGroup error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
   }
 };
 
-exports.deleteGroup = async (req, res) => {
+exports.deleteGroup = async (req, res, next) => {
   try {
     const uid = req.user?._id;
     const uidStr = uid?.toString();
@@ -1323,23 +1417,51 @@ exports.deleteGroup = async (req, res) => {
         Group.findByIdAndDelete(groupId),
         GroupMessage.deleteMany({ group: groupId }),
         ScheduledMessage.deleteMany({ groupId }),
+        User.updateMany(
+          { _id: { $in: notifyMemberIds } },
+          {
+            $pull: {
+              archivedChats: groupId,
+              pinnedChats: groupId,
+              mutedChats: { chatId: groupId },
+            },
+          }
+        ).catch(() => {}),
       ]);
     } else {
-      await Group.findByIdAndUpdate(groupId, { $pull: { members: uid, admins: uid } });
+      const updatedGrp = await Group.findByIdAndUpdate(
+        groupId,
+        { $pull: { members: uid, admins: uid } },
+        { returnDocument: "after" }
+      ).select("members").lean();
+      if (updatedGrp) {
+        const rem = await User.find({ _id: { $in: updatedGrp.members || [] } }).select("firstName lastName").lean();
+        await Group.updateOne(
+          { _id: groupId },
+          { $set: { memberNames: rem.map((u) => `${u.firstName || ""} ${u.lastName || ""}`.trim()).filter(Boolean) } }
+        ).catch(() => {});
+      }
+      await User.findByIdAndUpdate(uidStr, {
+        $pull: {
+          archivedChats: groupId,
+          pinnedChats: groupId,
+          mutedChats: { chatId: groupId },
+        },
+      }).catch(() => {});
     }
-
-    await User.findByIdAndUpdate(uidStr, {
-      $pull: {
-        archivedChats: groupId,
-        pinnedChats: groupId,
-        mutedChats: { chatId: groupId },
-      },
-    }).catch(() => {});
 
     const io = req.app?.get("io");
     if (io) {
-      for (const mid of notifyMemberIds) {
-        emitToUser(io, mid, "groups_updated", { deletedId: groupId }).catch(() => {});
+      if (isCreator) {
+        for (const mid of notifyMemberIds) {
+          io.in(mid).socketsLeave(`group_${groupId}`);
+          io.in(`user_${mid}`).socketsLeave(`group_${groupId}`);
+          emitToUser(io, mid, "groups_updated", { deletedId: groupId }).catch(() => {});
+        }
+      } else {
+        io.in(uidStr).socketsLeave(`group_${groupId}`);
+        io.in(`user_${uidStr}`).socketsLeave(`group_${groupId}`);
+        emitToUser(io, uidStr, "groups_updated", { deletedId: groupId }).catch(() => {});
       }
     }
 
@@ -1349,6 +1471,445 @@ exports.deleteGroup = async (req, res) => {
     });
   } catch (err) {
     console.error("deleteGroup error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    return next(err);
+  }
+};
+
+// ---------------- AUDIENCE PROFILES (OPTIONAL: FAMILY / FRIENDS / BOSS / TEACHER / CUSTOM) ----------------
+
+const validateAvatarField = (rawAvatar) => {
+  const av = String(rawAvatar || "").trim();
+  if (!av) return { ok: true, value: "" };
+  if (!isSafeHttpUrl(av) && !/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(av)) {
+    return { ok: false, message: "Invalid avatar format" };
+  }
+  if (av.length > 2 * 1024 * 1024) {
+    return { ok: false, message: "Avatar image is too large (max 2MB)" };
+  }
+  return { ok: true, value: av };
+};
+
+const validateAudienceLinks = (rawLinks) => {
+  if (!Array.isArray(rawLinks)) {
+    return { ok: false, message: "Links must be an array" };
+  }
+  const cleaned = rawLinks
+    .slice(0, MAX_LINKS_PER_CIRCLE)
+    .map((l) => {
+      if (typeof l === "string") {
+        return isSafeHttpUrl(l) ? { title: "", url: l.trim().slice(0, 500) } : null;
+      }
+      if (l && typeof l === "object" && isSafeHttpUrl(l.url)) {
+        return {
+          title: String(l.title || l.label || "").trim().slice(0, 40),
+          url: String(l.url).trim().slice(0, 500),
+        };
+      }
+      return null;
+    })
+    .filter(Boolean);
+  return { ok: true, value: cleaned };
+};
+
+const ensureOwnerCirclesArray = (userDoc) => {
+  const current = Array.isArray(userDoc.audienceProfiles)
+    ? userDoc.audienceProfiles.map((c) => (typeof c.toObject === "function" ? c.toObject() : { ...c }))
+    : [];
+  const existingKeys = new Set(current.map((c) => String(c.key)));
+  for (const def of DEFAULT_AUDIENCE_CIRCLES) {
+    if (!existingKeys.has(def.key)) {
+      current.push({
+        key: def.key,
+        label: def.label,
+        enabled: false,
+        firstName: "",
+        lastName: "",
+        about: "",
+        avatar: "",
+        useCustomAvatar: false,
+        useCustomLinks: false,
+        links: [],
+        memberIds: [],
+        updatedAt: new Date(),
+      });
+    }
+  }
+  return current;
+};
+
+exports.getAudienceProfiles = async (req, res, next) => {
+  try {
+    const userDoc = await User.findById(req.user._id)
+      .select(`firstName lastName about avatar links ${AUDIENCE_USER_SELECT}`)
+      .lean();
+    if (!userDoc) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+    return res.status(200).json({
+      status: "success",
+      data: buildOwnerAudiencePayload(userDoc),
+    });
+  } catch (err) {
+    console.error("getAudienceProfiles error:", err);
+    return next(err);
+  }
+};
+
+exports.toggleAudienceProfiles = async (req, res, next) => {
+  try {
+    const userDoc = await User.findById(req.user._id).select(
+      `firstName lastName about avatar links privacy friends ${AUDIENCE_USER_SELECT}`
+    );
+    if (!userDoc) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+
+    const nextEnabled =
+      typeof req.body?.enabled === "boolean"
+        ? req.body.enabled
+        : !Boolean(userDoc.audienceProfilesEnabled);
+
+    const affectedViewerIds = collectAudienceMemberIds(userDoc);
+    userDoc.audienceProfilesEnabled = nextEnabled;
+    await userDoc.save({ validateModifiedOnly: true });
+
+    const io = req.app?.get("io");
+    if (io && affectedViewerIds.length > 0) {
+      emitProfileRefreshToViewers(io, userDoc, affectedViewerIds);
+    }
+
+    return res.status(200).json({
+      status: "success",
+      message: nextEnabled
+        ? "Audience profiles enabled"
+        : "Audience profiles disabled — everyone sees your normal profile",
+      data: buildOwnerAudiencePayload(userDoc),
+    });
+  } catch (err) {
+    console.error("toggleAudienceProfiles error:", err);
+    return next(err);
+  }
+};
+
+exports.upsertAudienceProfileCircle = async (req, res, next) => {
+  try {
+    const ownerIdStr = req.user._id.toString();
+    const rawKey = String(req.params.key || req.body?.key || "").trim().toLowerCase();
+    const isNewCustom = rawKey === "new" || !rawKey;
+    const labelInput = typeof req.body?.label === "string" ? req.body.label.trim().slice(0, 40) : "";
+
+    let key = isNewCustom ? slugifyCircleKey(labelInput) : rawKey;
+    if (!/^[a-z0-9_-]{2,32}$/.test(key)) {
+      return res.status(400).json({
+        status: "error",
+        message: "Invalid group key (use letters, numbers, hyphens, or underscores)",
+      });
+    }
+
+    const userDoc = await User.findById(req.user._id).select(
+      `firstName lastName about avatar links privacy friends ${AUDIENCE_USER_SELECT}`
+    );
+    if (!userDoc) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+
+    const circles = ensureOwnerCirclesArray(userDoc);
+    if (isNewCustom) {
+      const existingKeys = new Set(circles.map((c) => String(c.key)));
+      if (existingKeys.has(key)) {
+        key = `${key.slice(0, 26)}_${Date.now().toString(36).slice(-4)}`;
+      }
+      if (!labelInput) {
+        return res.status(400).json({ status: "error", message: "Group name is required" });
+      }
+      if (circles.length >= MAX_AUDIENCE_CIRCLES) {
+        return res.status(400).json({
+          status: "error",
+          message: `You can have up to ${MAX_AUDIENCE_CIRCLES} audience groups`,
+        });
+      }
+    }
+
+    const existingIdx = circles.findIndex((c) => String(c.key) === key);
+    if (existingIdx === -1 && circles.length >= MAX_AUDIENCE_CIRCLES) {
+      return res.status(400).json({
+        status: "error",
+        message: `You can have up to ${MAX_AUDIENCE_CIRCLES} audience groups`,
+      });
+    }
+
+    const prevCircle = existingIdx >= 0 ? circles[existingIdx] : null;
+    const defaultMeta = DEFAULT_AUDIENCE_CIRCLES.find((d) => d.key === key);
+
+    const affectedViewerIds = new Set(
+      (prevCircle?.memberIds || []).map((id) => String(id))
+    );
+
+    const nextCircle = {
+      key,
+      label: isDefaultCircleKey(key)
+        ? defaultMeta?.label || prevCircle?.label || labelInput || key
+        : labelInput || prevCircle?.label || key,
+      enabled:
+        typeof req.body?.enabled === "boolean"
+          ? req.body.enabled
+          : Boolean(prevCircle?.enabled),
+      firstName:
+        typeof req.body?.firstName === "string"
+          ? req.body.firstName.trim().slice(0, 50)
+          : prevCircle?.firstName || "",
+      lastName:
+        typeof req.body?.lastName === "string"
+          ? req.body.lastName.trim().slice(0, 50)
+          : prevCircle?.lastName || "",
+      about:
+        typeof req.body?.about === "string"
+          ? req.body.about.trim().slice(0, 200)
+          : prevCircle?.about || "",
+      avatar: prevCircle?.avatar || "",
+      useCustomAvatar:
+        typeof req.body?.useCustomAvatar === "boolean"
+          ? req.body.useCustomAvatar
+          : Boolean(prevCircle?.useCustomAvatar),
+      useCustomLinks:
+        typeof req.body?.useCustomLinks === "boolean"
+          ? req.body.useCustomLinks
+          : Boolean(prevCircle?.useCustomLinks),
+      links: Array.isArray(prevCircle?.links) ? prevCircle.links : [],
+      memberIds: Array.isArray(prevCircle?.memberIds)
+        ? prevCircle.memberIds.map((id) => String(id))
+        : [],
+      updatedAt: new Date(),
+    };
+
+    if (req.body?.avatar !== undefined) {
+      const avCheck = validateAvatarField(req.body.avatar);
+      if (!avCheck.ok) {
+        return res.status(400).json({ status: "error", message: avCheck.message });
+      }
+      nextCircle.avatar = avCheck.value;
+    }
+
+    if (req.body?.links !== undefined) {
+      const linksCheck = validateAudienceLinks(req.body.links);
+      if (!linksCheck.ok) {
+        return res.status(400).json({ status: "error", message: linksCheck.message });
+      }
+      nextCircle.links = linksCheck.value;
+    }
+
+    if (req.body?.memberIds !== undefined) {
+      if (!Array.isArray(req.body.memberIds)) {
+        return res.status(400).json({ status: "error", message: "memberIds must be an array" });
+      }
+      const uniqueIds = Array.from(
+        new Set(
+          req.body.memberIds
+            .map(extractIdString)
+            .filter((mid) => mid && mid !== ownerIdStr && mongoose.Types.ObjectId.isValid(mid))
+        )
+      ).slice(0, 200);
+      const memberSet = new Set(uniqueIds);
+      // Ensure each contact belongs to at most one circle
+      for (const other of circles) {
+        if (String(other.key) === key) continue;
+        const prevOther = Array.isArray(other.memberIds) ? other.memberIds.map(String) : [];
+        const filteredOther = prevOther.filter((id) => !memberSet.has(id));
+        if (filteredOther.length !== prevOther.length) {
+          other.memberIds = filteredOther;
+          other.updatedAt = new Date();
+        }
+      }
+      uniqueIds.forEach((id) => affectedViewerIds.add(id));
+      nextCircle.memberIds = uniqueIds;
+    }
+
+    const circleModTexts = [nextCircle.firstName, nextCircle.lastName, nextCircle.about]
+      .concat(
+        Array.isArray(nextCircle.links)
+          ? nextCircle.links.flatMap((l) => [l?.title, l?.label, l?.url].filter(Boolean))
+          : []
+      )
+      .filter(Boolean);
+    const circleImgData =
+      nextCircle.avatar && nextCircle.avatar.trim().toLowerCase().startsWith("data:image/")
+        ? nextCircle.avatar.trim()
+        : "";
+    if (circleModTexts.length > 0 || circleImgData) {
+      const circleMod = await enforceContentModeration({
+        userId: userDoc._id,
+        surface: "user_profile",
+        contentType: circleImgData ? "mixed" : "text",
+        text: circleModTexts.join(" "),
+        media: circleImgData,
+        skipBurstCheck: true,
+      });
+      if (!circleMod.allowed) {
+        return res.status(400).json({
+          status: "error",
+          code: "CONTENT_BLOCKED",
+          category: circleMod.category,
+          message: circleMod.reason,
+        });
+      }
+    }
+
+    if (existingIdx >= 0) {
+      circles[existingIdx] = nextCircle;
+    } else {
+      circles.push(nextCircle);
+    }
+
+    userDoc.audienceProfiles = circles;
+    userDoc.markModified("audienceProfiles");
+    await userDoc.save({ validateModifiedOnly: true });
+
+    const io = req.app?.get("io");
+    if (io && affectedViewerIds.size > 0) {
+      emitProfileRefreshToViewers(io, userDoc, Array.from(affectedViewerIds));
+    }
+
+    return res.status(200).json({
+      status: "success",
+      message: `${nextCircle.label} profile saved`,
+      data: buildOwnerAudiencePayload(userDoc),
+    });
+  } catch (err) {
+    console.error("upsertAudienceProfileCircle error:", err);
+    return next(err);
+  }
+};
+
+exports.deleteAudienceProfileCircle = async (req, res, next) => {
+  try {
+    const key = String(req.params.key || "").trim().toLowerCase();
+    if (!key) {
+      return res.status(400).json({ status: "error", message: "Group key is required" });
+    }
+
+    const userDoc = await User.findById(req.user._id).select(
+      `firstName lastName about avatar links privacy friends ${AUDIENCE_USER_SELECT}`
+    );
+    if (!userDoc) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+
+    const circles = ensureOwnerCirclesArray(userDoc);
+    const idx = circles.findIndex((c) => String(c.key) === key);
+    if (idx === -1) {
+      return res.status(404).json({ status: "error", message: "Audience group not found" });
+    }
+
+    const affectedViewerIds = (circles[idx].memberIds || []).map(String);
+
+    if (isDefaultCircleKey(key)) {
+      const def = DEFAULT_AUDIENCE_CIRCLES.find((d) => d.key === key);
+      circles[idx] = {
+        key,
+        label: def?.label || key,
+        enabled: false,
+        firstName: "",
+        lastName: "",
+        about: "",
+        avatar: "",
+        useCustomAvatar: false,
+        useCustomLinks: false,
+        links: [],
+        memberIds: [],
+        updatedAt: new Date(),
+      };
+    } else {
+      circles.splice(idx, 1);
+    }
+
+    userDoc.audienceProfiles = circles;
+    userDoc.markModified("audienceProfiles");
+    await userDoc.save({ validateModifiedOnly: true });
+
+    const io = req.app?.get("io");
+    if (io && affectedViewerIds.length > 0) {
+      emitProfileRefreshToViewers(io, userDoc, affectedViewerIds);
+    }
+
+    return res.status(200).json({
+      status: "success",
+      message: isDefaultCircleKey(key)
+        ? "Group reset to normal profile"
+        : "Audience group deleted",
+      data: buildOwnerAudiencePayload(userDoc),
+    });
+  } catch (err) {
+    console.error("deleteAudienceProfileCircle error:", err);
+    return next(err);
+  }
+};
+
+exports.assignContactToAudienceCircle = async (req, res, next) => {
+  try {
+    const ownerIdStr = req.user._id.toString();
+    const targetUserId = extractIdString(req.body?.userId);
+    const rawCircleKey = String(req.body?.circleKey || "").trim().toLowerCase();
+    const circleKey =
+      !rawCircleKey || rawCircleKey === "normal" || rawCircleKey === "none"
+        ? ""
+        : rawCircleKey;
+    const autoEnable = Boolean(req.body?.autoEnable);
+
+    if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId) || targetUserId === ownerIdStr) {
+      return res.status(400).json({ status: "error", message: "Valid contact userId is required" });
+    }
+
+    const userDoc = await User.findById(req.user._id).select(
+      `firstName lastName about avatar links privacy friends ${AUDIENCE_USER_SELECT}`
+    );
+    if (!userDoc) {
+      return res.status(404).json({ status: "error", message: "User not found" });
+    }
+
+    const circles = ensureOwnerCirclesArray(userDoc);
+    if (circleKey && !circles.some((c) => String(c.key) === circleKey)) {
+      return res.status(404).json({ status: "error", message: "Audience group not found" });
+    }
+
+    // Remove contact from every circle first so membership is mutually exclusive
+    for (const circle of circles) {
+      circle.memberIds = (circle.memberIds || [])
+        .map(String)
+        .filter((id) => id !== targetUserId);
+    }
+
+    if (circleKey) {
+      const target = circles.find((c) => String(c.key) === circleKey);
+      if (target) {
+        target.memberIds.push(targetUserId);
+        target.updatedAt = new Date();
+        if (autoEnable) {
+          target.enabled = true;
+        }
+      }
+      if (autoEnable) {
+        userDoc.audienceProfilesEnabled = true;
+      }
+    }
+
+    userDoc.audienceProfiles = circles;
+    userDoc.markModified("audienceProfiles");
+    await userDoc.save({ validateModifiedOnly: true });
+
+    const io = req.app?.get("io");
+    if (io) {
+      emitProfileRefreshToViewers(io, userDoc, [targetUserId]);
+    }
+
+    return res.status(200).json({
+      status: "success",
+      message: circleKey
+        ? "Contact assigned to audience group"
+        : "Contact reset to normal profile",
+      data: buildOwnerAudiencePayload(userDoc),
+    });
+  } catch (err) {
+    console.error("assignContactToAudienceCircle error:", err);
+    return next(err);
   }
 };

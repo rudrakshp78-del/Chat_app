@@ -57,12 +57,17 @@ function generateToken04(appId, userId, secret, effectiveTimeInSeconds, payload)
     err.errorCode = ErrorCode.userIDInvalid;
     throw err;
   }
-  if (!secret || typeof secret !== "string" || secret.length !== 32) {
+  if (!secret || typeof secret !== "string" || Buffer.byteLength(secret, "utf8") !== 32) {
     const err = new Error("secret must be a 32 byte string");
     err.errorCode = ErrorCode.secretInvalid;
     throw err;
   }
-  if (!effectiveTimeInSeconds || typeof effectiveTimeInSeconds !== "number") {
+  if (
+    typeof effectiveTimeInSeconds !== "number" ||
+    !Number.isInteger(effectiveTimeInSeconds) ||
+    effectiveTimeInSeconds <= 0 ||
+    effectiveTimeInSeconds > 86400
+  ) {
     const err = new Error("effectiveTimeInSeconds invalid");
     err.errorCode = ErrorCode.effectiveTimeInSecondsInvalid;
     throw err;

@@ -4,10 +4,12 @@ const requestSchema = new mongoose.Schema({
   sender: {
     type: mongoose.Schema.ObjectId,
     ref: "User",
+    required: true,
   },
   recipient: {
     type: mongoose.Schema.ObjectId,
     ref: "User",
+    required: true,
   },
   createdAt: {
     type: Date,
@@ -16,8 +18,7 @@ const requestSchema = new mongoose.Schema({
 });
 
 requestSchema.index({ recipient: 1 });
-requestSchema.index({ sender: 1 });
 requestSchema.index({ sender: 1, recipient: 1 }, { unique: true });
 
-const FriendRequest = new mongoose.model("FriendRequest", requestSchema);
+const FriendRequest = mongoose.model("FriendRequest", requestSchema);
 module.exports = FriendRequest;

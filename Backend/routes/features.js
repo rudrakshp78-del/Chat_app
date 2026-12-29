@@ -4,6 +4,7 @@ const features = require("../controllers/features");
 
 // Public/read-safe or protected routes
 router.get("/storage-status", authController.protect, features.getStorageStatus);
+router.get("/moderation/status", authController.protect, features.getModerationStatus);
 
 // Privacy (server-enforced)
 router.get("/privacy", authController.protect, features.getPrivacy);

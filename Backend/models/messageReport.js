@@ -43,5 +43,13 @@ const messageReportSchema = new mongoose.Schema(
 );
 
 messageReportSchema.index({ status: 1, createdAt: -1 });
+messageReportSchema.index({ reportedUser: 1, createdAt: -1 });
+messageReportSchema.index(
+  { reporter: 1, conversationId: 1, groupId: 1, messageId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { messageId: { $gt: "" } },
+  }
+);
 
 module.exports = mongoose.model("MessageReport", messageReportSchema);

@@ -9,7 +9,33 @@ const {
   signAuthToken,
   getSafeTokenVersion,
   isTokenRevokedForUser,
+  verifyAuthToken,
+  parseBearerToken,
+  isSafeHttpUrl,
 } = require("../utils/authTokens");
+
+// Dummy bcrypt hash for timing equalization when login user doesn't exist
+const DUMMY_PASSWORD_HASH = "$2b$12$C6UzMDM.H6dfI/f/IKcEeO9Y7q8fM4gU2bN9q3t8nL7pR2wX5yZ0a";
+
+function createUserSession(user, req, label = "Web / App Session") {
+  const sessionId = crypto.randomBytes(12).toString("hex");
+  const ua = String(req?.headers?.["user-agent"] || "").slice(0, 300);
+  const ip = String(req?.ip || req?.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+  user.activeSessions = (user.activeSessions || []).filter((s) => !s.revoked);
+  user.activeSessions.push({
+    sessionId,
+    deviceName: label,
+    userAgent: ua,
+    ipAddress: ip,
+    createdAt: new Date(),
+    lastActive: new Date(),
+    revoked: false,
+  });
+  if (user.activeSessions.length > 25) {
+    user.activeSessions = user.activeSessions.slice(-25);
+  }
+  return sessionId;
+}
 
 // Model
 const User = require("../models/user");
@@ -25,6 +51,22 @@ const isStrongPasswordValue = (password) =>
   /[a-zA-Z]/.test(password) &&
   /[0-9]/.test(password) &&
   /[^a-zA-Z0-9]/.test(password);
+
+// Public capability flags (booleans only — never exposes credentials)
+exports.getAuthCapabilities = (req, res) => {
+  const emailCfg = mailService.getEmailConfigStatus();
+  const hasSms = smsService.hasAnySmsProvider();
+  const isDev = process.env.NODE_ENV === "development";
+  return res.status(200).json({
+    status: "success",
+    data: {
+      emailSignup: Boolean(emailCfg.hasAnyProvider || isDev),
+      phoneSignup: Boolean(hasSms || isDev),
+      smsConfigured: Boolean(hasSms),
+      googleLogin: Boolean((process.env.GOOGLE_CLIENT_ID || "").trim()),
+    },
+  });
+};
 
 // Centralized token helper wrapper
 const signToken = (userId, tokenVersion = 0, sessionId = null) =>
@@ -77,6 +119,24 @@ exports.register = catchAsync(async (req, res, next) => {
       status: "error",
       message:
         "Password must be strong: at least 8 characters with letters, numbers, and special characters (!@#$%...).",
+    });
+  }
+
+  const isDev = process.env.NODE_ENV === "development";
+  if (channel === "phone" && !smsService.hasAnySmsProvider() && !isDev) {
+    return res.status(503).json({
+      status: "error",
+      code: "SMS_NOT_CONFIGURED",
+      message:
+        "SMS OTP service is not configured on the server yet. Please create your account with Email Address instead.",
+    });
+  }
+  if (channel === "email" && !mailService.getEmailConfigStatus().hasAnyProvider && !isDev) {
+    return res.status(503).json({
+      status: "error",
+      code: "EMAIL_NOT_CONFIGURED",
+      message:
+        "Email OTP service is not configured on the server right now. Please try again later.",
     });
   }
 
@@ -227,16 +287,33 @@ exports.sendOTP = catchAsync(async (req, res) => {
     }
   }
 
+  // If delivery failed outside development, clear OTP timestamp so immediate retry is not blocked by 429 cooldown
+  const delivered = channel === "phone" ? smsSent : emailSent;
+  if (!delivered && !isDev) {
+    await User.updateOne(
+      { _id: user._id },
+      { $unset: { otp: 1, otp_expiry_time: 1 }, $set: { otp_attempts: 0 } }
+    );
+    return res.status(503).json({
+      status: "error",
+      channel,
+      emailSent,
+      smsSent,
+      message:
+        channel === "phone"
+          ? "Could not send verification SMS right now. Please use Email Address to create your account or try again later."
+          : "Could not send verification email right now. Please check your email address or try again shortly.",
+    });
+  }
+
   const message =
     channel === "phone"
       ? smsSent
         ? "OTP sent to your mobile number via SMS!"
-        : isDev
-        ? "Account registered! SMS gateway not configured — check dev OTP."
-        : "Account registered! SMS delivery is currently unavailable. Please configure an SMS provider or use Email."
+        : "Account registered! SMS gateway not configured — check dev OTP."
       : emailSent
       ? "OTP sent successfully to your email!"
-      : "Account registered! Verification email could not be delivered right now.";
+      : "Account registered! Mail delivery fallback active — check dev OTP.";
 
   return res.status(200).json({
     status: "success",
@@ -329,6 +406,24 @@ exports.resendOTP = catchAsync(async (req, res) => {
     }
   }
 
+  const isDev = process.env.NODE_ENV === "development";
+  const delivered = isPhone ? smsSent : emailSent;
+  if (!delivered && !isDev) {
+    await User.updateOne(
+      { _id: user._id },
+      { $unset: { otp: 1, otp_expiry_time: 1 }, $set: { otp_attempts: 0 } }
+    );
+    return res.status(503).json({
+      status: "error",
+      channel: isPhone ? "phone" : "email",
+      emailSent,
+      smsSent,
+      message: isPhone
+        ? "Could not send verification SMS right now. Please try again later or sign up with Email Address."
+        : "Could not send verification email right now. Please try again shortly.",
+    });
+  }
+
   return res.status(200).json({
     status: "success",
     channel: isPhone ? "phone" : "email",
@@ -337,9 +432,11 @@ exports.resendOTP = catchAsync(async (req, res) => {
     message: isPhone
       ? smsSent
         ? "New OTP sent to your mobile number via SMS!"
-        : "SMS delivery is currently unavailable."
-      : "New OTP sent successfully to your email!",
-    ...(process.env.NODE_ENV === "development" ? { dev_otp: new_otp } : {}),
+        : "New dev OTP generated (SMS gateway not configured)."
+      : emailSent
+      ? "New OTP sent successfully to your email!"
+      : "New dev OTP generated (email delivery fallback active).",
+    ...(isDev ? { dev_otp: new_otp } : {}),
   });
 });
 
@@ -370,17 +467,10 @@ exports.verifyOTP = catchAsync(async (req, res) => {
     "+otp +otp_expiry_time +otp_attempts +security.tokenVersion"
   );
 
-  if (!user || user.verified || !user.otp || !user.otp_expiry_time) {
+  if (!user || user.verified || !user.otp || !user.otp_expiry_time || user.otp_expiry_time <= new Date()) {
     return res.status(400).json({
       status: "error",
       message: "Invalid or expired verification code.",
-    });
-  }
-
-  if (user.otp_expiry_time <= new Date()) {
-    return res.status(400).json({
-      status: "error",
-      message: "OTP expired. Please request a new OTP.",
     });
   }
 
@@ -388,7 +478,7 @@ exports.verifyOTP = catchAsync(async (req, res) => {
   const lockedCheck = await User.findOneAndUpdate(
     { _id: user._id, otp_attempts: { $lt: 5 } },
     { $inc: { otp_attempts: 1 } },
-    { new: true }
+    { returnDocument: "after" }
   ).select("+otp_attempts");
 
   if (!lockedCheck) {
@@ -425,9 +515,10 @@ exports.verifyOTP = catchAsync(async (req, res) => {
   user.otp = undefined;
   user.otp_expiry_time = undefined;
   user.otp_attempts = 0;
+  const sessionId = createUserSession(user, req, "Primary Device");
   await user.save({ validateBeforeSave: false });
 
-  const token = signToken(user._id, getSafeTokenVersion(user));
+  const token = signToken(user._id, getSafeTokenVersion(user), sessionId);
 
   return res.status(200).json({
     status: "success",
@@ -468,14 +559,25 @@ exports.login = catchAsync(async (req, res) => {
   }
 
   const query = isEmailInput ? { email: rawId.toLowerCase() } : { phone: normalizedPhone };
-  const user = await User.findOne(query).select("+password +security.tokenVersion");
+  const user = await User.findOne(query).select("+password +security.tokenVersion moderationBanned activeSessions");
 
-  if (!user || !user.password || !(await user.correctPassword(password, user.password))) {
+  const passwordValid = user && user.password
+    ? await user.correctPassword(password, user.password)
+    : await require("bcryptjs").compare(password, DUMMY_PASSWORD_HASH).then(() => false);
+
+  if (!user || !user.password || !passwordValid) {
     return res.status(401).json({
       status: "error",
       message: isEmailInput
         ? "Email or password is incorrect"
         : "Mobile number or password is incorrect",
+    });
+  }
+
+  if (user.moderationBanned) {
+    return res.status(403).json({
+      status: "error",
+      message: "This account has been suspended for safety policy violations.",
     });
   }
 
@@ -488,7 +590,9 @@ exports.login = catchAsync(async (req, res) => {
     });
   }
 
-  const token = signToken(user._id, getSafeTokenVersion(user));
+  const sessionId = createUserSession(user, req, "Login Session");
+  await user.save({ validateBeforeSave: false });
+  const token = signToken(user._id, getSafeTokenVersion(user), sessionId);
 
   return res.status(200).json({
     status: "success",
@@ -502,11 +606,19 @@ exports.login = catchAsync(async (req, res) => {
 // LOGOUT (Invalidates active session if sid present)
 // ==========================================
 exports.logout = catchAsync(async (req, res) => {
-  if (req.user && req.sessionId && Array.isArray(req.user.activeSessions)) {
-    await User.updateOne(
-      { _id: req.user._id, "activeSessions.sessionId": req.sessionId },
-      { $set: { "activeSessions.$.revoked": true } }
-    );
+  if (req.user) {
+    if (req.sessionId) {
+      await User.updateOne(
+        { _id: req.user._id, "activeSessions.sessionId": req.sessionId },
+        { $set: { "activeSessions.$.revoked": true } }
+      );
+    } else {
+      // Legacy token without sid: bump tokenVersion so stolen token is revoked server-side
+      await User.updateOne(
+        { _id: req.user._id },
+        { $inc: { "security.tokenVersion": 1 } }
+      );
+    }
   }
   return res.status(200).json({
     status: "success",
@@ -536,10 +648,18 @@ exports.socialLogin = catchAsync(async (req, res) => {
     });
   }
 
-  // Verify ID token directly with Google's tokeninfo endpoint
-  const resp = await fetch(
-    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
-  );
+  // Verify ID token directly with Google's tokeninfo endpoint (with timeout)
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  let resp;
+  try {
+    resp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+      { signal: controller.signal }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   if (!resp.ok) {
     return res.status(401).json({
       status: "error",
@@ -547,15 +667,28 @@ exports.socialLogin = catchAsync(async (req, res) => {
     });
   }
   const info = await resp.json();
-  if (info.aud !== expectedClientId || info.email_verified !== "true" || !info.email) {
+  const validIss =
+    info.iss === "accounts.google.com" ||
+    info.iss === "https://accounts.google.com";
+  if (
+    info.aud !== expectedClientId ||
+    !validIss ||
+    info.email_verified !== "true" ||
+    !info.email
+  ) {
     return res.status(401).json({
       status: "error",
-      message: "Google token audience or email verification check failed.",
+      message: "Google token audience, issuer, or email verification check failed.",
     });
   }
 
   const normalizedEmail = String(info.email).trim().toLowerCase();
-  let user = await User.findOne({ email: normalizedEmail }).select("+security.tokenVersion");
+  let user = await User.findOne({ email: normalizedEmail }).select("+security.tokenVersion moderationBanned activeSessions");
+
+  const safeGoogleAvatar =
+    typeof info.picture === "string" && isSafeHttpUrl(info.picture) && info.picture.startsWith("https://")
+      ? info.picture
+      : "";
 
   if (!user) {
     user = await User.create({
@@ -563,9 +696,14 @@ exports.socialLogin = catchAsync(async (req, res) => {
       lastName: String(info.family_name || "Google").slice(0, 60),
       email: normalizedEmail,
       password: crypto.randomBytes(24).toString("hex"),
-      avatar: typeof info.picture === "string" ? info.picture : "",
+      avatar: safeGoogleAvatar,
       verified: true,
       provider: "Google",
+    });
+  } else if (user.moderationBanned) {
+    return res.status(403).json({
+      status: "error",
+      message: "This account has been suspended for safety policy violations.",
     });
   } else if (user.provider !== "Google") {
     return res.status(400).json({
@@ -574,7 +712,9 @@ exports.socialLogin = catchAsync(async (req, res) => {
     });
   }
 
-  const token = signToken(user._id, getSafeTokenVersion(user));
+  const sessionId = createUserSession(user, req, "Google Sign-In");
+  await user.save({ validateBeforeSave: false });
+  const token = signToken(user._id, getSafeTokenVersion(user), sessionId);
   return res.status(200).json({
     status: "success",
     message: "Logged in with Google successfully!",
@@ -587,10 +727,8 @@ exports.socialLogin = catchAsync(async (req, res) => {
 // PROTECT MIDDLEWARE (Strict JWT Expiry + Revocation Check)
 // ==========================================
 exports.protect = catchAsync(async (req, res, next) => {
-  let token;
-  if (req.headers.authorization && req.headers.authorization.startsWith("Bearer")) {
-    token = req.headers.authorization.split(" ")[1];
-  } else if (req.cookies?.jwt) {
+  let token = parseBearerToken(req.headers.authorization);
+  if (!token && req.cookies?.jwt) {
     token = req.cookies.jwt;
   }
 
@@ -603,7 +741,7 @@ exports.protect = catchAsync(async (req, res, next) => {
 
   let decoded;
   try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET);
+    decoded = verifyAuthToken(token);
   } catch (err) {
     return res.status(401).json({
       status: "error",
@@ -612,7 +750,7 @@ exports.protect = catchAsync(async (req, res, next) => {
   }
 
   const this_user = await User.findById(decoded.userId).select(
-    "+passwordChangedAt +security.tokenVersion"
+    "+passwordChangedAt +security.tokenVersion moderationBanned"
   );
   if (!this_user) {
     return res.status(401).json({
@@ -623,7 +761,10 @@ exports.protect = catchAsync(async (req, res, next) => {
 
   const rev = isTokenRevokedForUser(this_user, decoded);
   if (rev.revoked) {
-    return res.status(401).json({ status: "error", message: rev.reason });
+    return res.status(rev.reason?.includes("suspended") ? 403 : 401).json({
+      status: "error",
+      message: rev.reason,
+    });
   }
 
   if (this_user.changedPasswordAfter(decoded.iat)) {
@@ -662,8 +803,8 @@ exports.protect = catchAsync(async (req, res, next) => {
 // ==========================================
 exports.refreshToken = catchAsync(async (req, res) => {
   let token = req.body?.token;
-  if (!token && req.headers.authorization && req.headers.authorization.startsWith("Bearer")) {
-    token = req.headers.authorization.split(" ")[1];
+  if (!token) {
+    token = parseBearerToken(req.headers.authorization);
   }
   if (!token || typeof token !== "string") {
     return res.status(400).json({ status: "error", message: "Token is required for refresh" });
@@ -671,14 +812,14 @@ exports.refreshToken = catchAsync(async (req, res) => {
 
   let decoded;
   try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET, { ignoreExpiration: true });
+    decoded = verifyAuthToken(token, { ignoreExpiration: true });
   } catch {
     return res.status(401).json({ status: "error", message: "Invalid token signature" });
   }
 
-  // Reject tokens expired more than 7 days ago
+  // Require exp claim and reject tokens expired more than 7 days ago
   const nowSec = Math.floor(Date.now() / 1000);
-  if (decoded.exp && nowSec - decoded.exp > 7 * 24 * 3600) {
+  if (!decoded.exp || nowSec - decoded.exp > 7 * 24 * 3600) {
     return res.status(401).json({
       status: "error",
       message: "Session expired. Please log in again.",
@@ -686,7 +827,7 @@ exports.refreshToken = catchAsync(async (req, res) => {
   }
 
   const user = await User.findById(decoded.userId).select(
-    "+passwordChangedAt +security.tokenVersion"
+    "+passwordChangedAt +security.tokenVersion moderationBanned"
   );
   if (!user || !user.verified) {
     return res.status(401).json({ status: "error", message: "User no longer exists" });
@@ -694,7 +835,10 @@ exports.refreshToken = catchAsync(async (req, res) => {
 
   const rev = isTokenRevokedForUser(user, decoded);
   if (rev.revoked) {
-    return res.status(401).json({ status: "error", message: rev.reason });
+    return res.status(rev.reason?.includes("suspended") ? 403 : 401).json({
+      status: "error",
+      message: rev.reason,
+    });
   }
 
   if (user.changedPasswordAfter(decoded.iat)) {
@@ -730,18 +874,26 @@ exports.forgotPassword = catchAsync(async (req, res) => {
     message: "If an account is registered with that email, a password reset link has been sent.",
   };
 
-  let user = await User.findOne({ email });
+  let user = await User.findOne({ email }).select("+passwordResetExpires");
   if (!user) {
     return res.status(200).json(genericOk);
+  }
+
+  // Per-email cooldown (60s) to prevent inbox bombing across IPs
+  if (user.passwordResetExpires) {
+    const issuedAtMs = new Date(user.passwordResetExpires).getTime() - 10 * 60 * 1000;
+    if (Date.now() - issuedAtMs < 60 * 1000) {
+      return res.status(200).json(genericOk);
+    }
   }
 
   const resetToken = user.createPasswordResetToken();
   await user.save({ validateBeforeSave: false });
 
-  const isProd = process.env.NODE_ENV === "production";
+  const isDev = process.env.NODE_ENV === "development";
   const configuredOrigin = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
   const frontendOrigin =
-    configuredOrigin || (isProd ? "https://trackon.netlify.app" : "http://localhost:3000");
+    configuredOrigin || (isDev ? "http://localhost:3000" : "https://trackon.netlify.app");
   const resetURL = `${frontendOrigin}/auth/new-password?token=${resetToken}`;
 
   try {
@@ -759,14 +911,13 @@ exports.forgotPassword = catchAsync(async (req, res) => {
       html: resetPasswordTemplate(user.firstName || "there", resetURL),
       text: `Hello ${user.firstName || "there"},\n\nReset your Trackon password here (valid 10 min):\n\n${resetURL}`,
     });
-    return res.status(200).json({ ...genericOk, emailSent: true });
+    return res.status(200).json(genericOk);
   } catch (err) {
     console.error("Failed to send password reset email:", err?.message || err);
-    if (!isProd) {
+    if (isDev && process.env.ALLOW_DEV_RESET_URL === "true") {
       return res.status(200).json({
         status: "success",
-        message: "Password reset link generated (development mode).",
-        emailSent: false,
+        message: "Password reset link generated (local development mode).",
         dev_reset_url: resetURL,
       });
     }
@@ -781,7 +932,7 @@ exports.forgotPassword = catchAsync(async (req, res) => {
 });
 
 // ==========================================
-// RESET PASSWORD (Requires passwordConfirm + Revokes All Old Sessions)
+// RESET PASSWORD (Atomic token claim + Revokes & disconnects all old sessions)
 // ==========================================
 exports.resetPassword = catchAsync(async (req, res) => {
   const token = req.body?.token ? String(req.body.token).trim() : "";
@@ -789,19 +940,6 @@ exports.resetPassword = catchAsync(async (req, res) => {
     return res.status(400).json({
       status: "error",
       message: "Reset token is missing or invalid.",
-    });
-  }
-
-  const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
-  const user = await User.findOne({
-    passwordResetToken: hashedToken,
-    passwordResetExpires: { $gt: Date.now() },
-  }).select("+passwordResetToken +passwordResetExpires +security.tokenVersion");
-
-  if (!user) {
-    return res.status(400).json({
-      status: "error",
-      message: "Password reset token is invalid or has expired.",
     });
   }
 
@@ -821,17 +959,47 @@ exports.resetPassword = catchAsync(async (req, res) => {
     });
   }
 
+  const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
+  // Atomically claim and consume the reset token so concurrent requests cannot reuse it
+  const user = await User.findOneAndUpdate(
+    {
+      passwordResetToken: hashedToken,
+      passwordResetExpires: { $gt: Date.now() },
+    },
+    {
+      $unset: { passwordResetToken: 1, passwordResetExpires: 1 },
+    },
+    { returnDocument: "after" }
+  ).select("+security.tokenVersion");
+
+  if (!user) {
+    return res.status(400).json({
+      status: "error",
+      message: "Password reset token is invalid or has expired.",
+    });
+  }
+
   const nextTv = getSafeTokenVersion(user) + 1;
   user.password = password;
-  user.passwordResetToken = undefined;
-  user.passwordResetExpires = undefined;
   user.security = user.security || {};
   user.security.tokenVersion = nextTv;
   user.activeSessions = [];
   user.linkedDevices = [];
+  user.socket_id = "";
+  const sessionId = createUserSession(user, req, "Password Reset Session");
   await user.save();
 
-  const authToken = signToken(user._id, nextTv);
+  const authToken = signToken(user._id, nextTv, sessionId);
+
+  const io = req.app.get("io");
+  if (io) {
+    const uid = user._id.toString();
+    io.to(uid).to(`user_${uid}`).emit("session_revoked", {
+      user_id: uid,
+      reason: "Password was reset. Please sign in again.",
+    });
+    io.in(uid).disconnectSockets(true);
+  }
 
   res.status(200).json({
     status: "success",

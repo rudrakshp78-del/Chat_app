@@ -15,6 +15,7 @@ function signAuthToken(userId, tokenVersion = 0, sessionId = null) {
     payload.sid = String(sessionId);
   }
   return jwt.sign(payload, process.env.JWT_SECRET, {
+    algorithm: "HS256",
     expiresIn: DEFAULT_EXPIRES_IN(),
   });
 }
@@ -24,18 +25,36 @@ function getSafeTokenVersion(user) {
 }
 
 function isTokenRevokedForUser(user, decoded) {
+  if (user?.moderationBanned) {
+    return { revoked: true, reason: "This account has been suspended for safety violations." };
+  }
   const currentTv = getSafeTokenVersion(user);
   const tokenTv = Number(decoded?.tv || 0);
   if (currentTv > 0 && tokenTv < currentTv) {
     return { revoked: true, reason: "Your session was signed out from another device. Please log in again." };
   }
-  if (decoded?.sid && Array.isArray(user?.activeSessions)) {
-    const sess = user.activeSessions.find((s) => s.sessionId === decoded.sid);
-    if (sess && sess.revoked) {
+  if (decoded?.sid) {
+    const sessions = Array.isArray(user?.activeSessions) ? user.activeSessions : [];
+    const sess = sessions.find((s) => s.sessionId === decoded.sid);
+    // Fail closed if a sid-bound token is missing from activeSessions or explicitly revoked
+    if (!sess || sess.revoked) {
       return { revoked: true, reason: "This device session was revoked. Please log in again." };
     }
   }
   return { revoked: false };
+}
+
+function verifyAuthToken(token, options = {}) {
+  return jwt.verify(token, process.env.JWT_SECRET, {
+    algorithms: ["HS256"],
+    ...options,
+  });
+}
+
+function parseBearerToken(authHeader) {
+  if (!authHeader || typeof authHeader !== "string") return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  return match ? match[1] : null;
 }
 
 function isSafeHttpUrl(rawUrl) {
@@ -59,6 +78,8 @@ function escapeHtml(str) {
 
 module.exports = {
   signAuthToken,
+  verifyAuthToken,
+  parseBearerToken,
   getSafeTokenVersion,
   isTokenRevokedForUser,
   isSafeHttpUrl,

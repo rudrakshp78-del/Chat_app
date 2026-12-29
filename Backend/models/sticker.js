@@ -23,6 +23,7 @@ const customStickerSchema = new mongoose.Schema(
     dataUrl: {
       type: String,
       required: true,
+      maxlength: 3000000,
     },
   },
   { timestamps: true }

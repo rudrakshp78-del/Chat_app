@@ -56,7 +56,9 @@ app.use(
       if (process.env.NODE_ENV === "development") {
         return callback(null, true);
       }
-      return callback(new Error("Not allowed by CORS policy"));
+      const corsErr = new Error("Not allowed by CORS policy");
+      corsErr.statusCode = 403;
+      return callback(corsErr);
     },
     methods: ["GET", "POST", "PATCH", "DELETE", "PUT"],
     credentials: true,
@@ -75,7 +77,15 @@ const MAX_SANITIZE_DEPTH = 12;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function sanitizeObject(obj, depth = 0) {
-  if (!obj || typeof obj !== "object" || depth > MAX_SANITIZE_DEPTH) return;
+  if (!obj || typeof obj !== "object" || depth > MAX_SANITIZE_DEPTH) return obj;
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i += 1) {
+      if (obj[i] && typeof obj[i] === "object") {
+        sanitizeObject(obj[i], depth + 1);
+      }
+    }
+    return obj;
+  }
   for (const key of Object.keys(obj)) {
     if (key.startsWith("$") || key.includes(".") || FORBIDDEN_KEYS.has(key)) {
       delete obj[key];
@@ -83,12 +93,24 @@ function sanitizeObject(obj, depth = 0) {
       sanitizeObject(obj[key], depth + 1);
     }
   }
+  return obj;
 }
 
 app.use((req, res, next) => {
   if (req.body) sanitizeObject(req.body);
   if (req.params) sanitizeObject(req.params);
-  if (req.query) sanitizeObject(req.query);
+  // Express 5 defines req.query as a read-only getter returning a fresh object per access.
+  // Sanitize a copy and shadow the getter on this request instance so handlers always read clean data.
+  const rawQuery = req.query;
+  if (rawQuery && typeof rawQuery === "object") {
+    const cleanQuery = sanitizeObject(rawQuery);
+    Object.defineProperty(req, "query", {
+      value: cleanQuery,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
   next();
 });
 
@@ -101,9 +123,32 @@ if (process.env.NODE_ENV === "development") {
 const apiLimiter = rateLimit({
   max: 1500,
   windowMs: 60 * 60 * 1000,
+  skip: (req) => req.path === "/health",
   message: {
     status: "error",
     message: "Too many requests from this IP, please try again in an hour.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const sensitiveActionLimiter = rateLimit({
+  max: 12,
+  windowMs: 15 * 60 * 1000,
+  message: {
+    status: "error",
+    message: "Too many security attempts, please try again in 15 minutes.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const aiLimiter = rateLimit({
+  max: 60,
+  windowMs: 15 * 60 * 1000,
+  message: {
+    status: "error",
+    message: "Too many AI requests, please wait a few minutes and try again.",
   },
   standardHeaders: true,
   legacyHeaders: false,
@@ -129,6 +174,9 @@ const authPollingLimiter = rateLimit({
 
 app.use("/auth/device-pair/status", authPollingLimiter);
 app.use("/auth", authStrictLimiter);
+app.use("/features/security/2fa", sensitiveActionLimiter);
+app.use("/features/account/delete", sensitiveActionLimiter);
+app.use("/features/ai", aiLimiter);
 app.use("/", apiLimiter);
 
 // 7. Health endpoint & application routes

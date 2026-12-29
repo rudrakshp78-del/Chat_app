@@ -25,6 +25,16 @@ const hasAnySmsProvider = () => {
   return s.hasFast2SMS || s.hasTwilio || s.hasMsg91 || s.hasTextbelt;
 };
 
+async function fetchWithTimeout(url, options, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sendViaFast2SMS(toPhone, otpCode, messageText) {
   const apiKey = process.env.FAST2SMS_API_KEY.trim();
   const localNumber = extractLocalNumber(toPhone);
@@ -43,7 +53,7 @@ async function sendViaFast2SMS(toPhone, otpCode, messageText) {
         numbers: localNumber,
       };
 
-  const resp = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+  const resp = await fetchWithTimeout("https://www.fast2sms.com/dev/bulkV2", {
     method: "POST",
     headers: {
       authorization: apiKey,
@@ -69,7 +79,7 @@ async function sendViaTwilio(toPhone, messageText) {
   params.append("From", from);
   params.append("Body", messageText);
 
-  const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+  const resp = await fetchWithTimeout(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
     method: "POST",
     headers: {
       Authorization: `Basic ${auth}`,
@@ -89,7 +99,7 @@ async function sendViaMsg91(toPhone, otpCode) {
   const templateId = process.env.MSG91_TEMPLATE_ID.trim();
   const mobile = String(toPhone || "").replace(/\D/g, "");
 
-  const resp = await fetch("https://control.msg91.com/api/v5/otp", {
+  const resp = await fetchWithTimeout("https://control.msg91.com/api/v5/otp", {
     method: "POST",
     headers: {
       authkey: authKey,
@@ -110,7 +120,7 @@ async function sendViaMsg91(toPhone, otpCode) {
 
 async function sendViaTextbelt(toPhone, messageText) {
   const key = process.env.TEXTBELT_API_KEY.trim();
-  const resp = await fetch("https://textbelt.com/text", {
+  const resp = await fetchWithTimeout("https://textbelt.com/text", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -126,8 +136,36 @@ async function sendViaTextbelt(toPhone, messageText) {
   return { provider: "textbelt", textId: data?.textId };
 }
 
+function sanitizeSmsName(rawName) {
+  const clean = String(rawName || "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/[@#\r\n\t]+/g, " ")
+    .replace(/[^a-zA-Z0-9\s'-]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 20);
+  return clean || "there";
+}
+
+function getOtpDomain() {
+  const configured = (process.env.OTP_DOMAIN || "").trim();
+  if (configured && /^[a-z0-9.-]+$/i.test(configured)) {
+    return configured;
+  }
+  const frontendUrl = (process.env.FRONTEND_URL || "https://trackon.netlify.app").trim();
+  try {
+    return new URL(frontendUrl).hostname;
+  } catch {
+    return "trackon.netlify.app";
+  }
+}
+
 async function sendOtpSMS({ to, otp, firstName = "there" }) {
-  const messageText = `Hello ${firstName}, your Track-Chat verification OTP is ${otp}. Valid for 10 minutes. Do not share this code.`;
+  const otpDomain = getOtpDomain();
+  const safeName = sanitizeSmsName(firstName);
+  // WebOTP-compliant last line (@domain #code) enables browser SMS OTP auto-fill while staying readable for Android SMS User Consent & OS autofill.
+  // Note: Fast2SMS "otp" route and MSG91 use provider/DLT templates configured in their dashboards.
+  const messageText = `Hello ${safeName}, your Track-Chat verification OTP is ${otp}. Valid for 10 minutes. Do not share this code.\n\n@${otpDomain} #${otp}`;
 
   const config = getSmsConfigStatus();
   const errors = [];
@@ -136,7 +174,11 @@ async function sendOtpSMS({ to, otp, firstName = "there" }) {
     throw new Error("Global fetch is not available in this Node runtime.");
   }
 
-  if (config.hasFast2SMS) {
+  // Fast2SMS is strictly India-only (+91, 10-digit mobile number). Never route international numbers to Fast2SMS!
+  const isIndianNumber =
+    typeof to === "string" && /^\+91[6-9]\d{9}$/.test(to.trim());
+
+  if (config.hasFast2SMS && isIndianNumber) {
     try {
       return await sendViaFast2SMS(to, otp, messageText);
     } catch (err) {
@@ -152,7 +194,7 @@ async function sendOtpSMS({ to, otp, firstName = "there" }) {
     }
   }
 
-  if (config.hasMsg91) {
+  if (config.hasMsg91 && isIndianNumber) {
     try {
       return await sendViaMsg91(to, otp);
     } catch (err) {
@@ -170,7 +212,9 @@ async function sendOtpSMS({ to, otp, firstName = "there" }) {
 
   if (errors.length === 0) {
     throw new Error(
-      "No SMS provider configured. Set FAST2SMS_API_KEY, TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_PHONE_NUMBER, or MSG91_AUTH_KEY/MSG91_TEMPLATE_ID in Backend/config.env."
+      isIndianNumber
+        ? "No SMS provider configured. Set FAST2SMS_API_KEY, TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_PHONE_NUMBER, or MSG91_AUTH_KEY/MSG91_TEMPLATE_ID in Backend/config.env."
+        : "No international SMS provider configured for this country code. Configure Twilio or Textbelt in Backend/config.env."
     );
   }
   throw new Error(errors.join(" | "));

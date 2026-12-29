@@ -36,20 +36,30 @@ const scheduledMessageSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      maxlength: 4000,
+      // Sized to hold AES-256-GCM envelope of up to 4000 UTF-8 characters on re-saves
+      maxlength: 25000,
+      validate: {
+        validator: function (val) {
+          if (typeof val !== "string") return false;
+          if (val.startsWith("enc:v1:") || val.startsWith("enc:v2:")) return true;
+          return val.length <= 4000;
+        },
+        message: "Scheduled message text cannot exceed 4000 characters.",
+      },
     },
+    textHash: { type: String, default: "" },
+    hashAlgorithm: { type: String, default: "" },
+    atRestEncrypted: { type: Boolean, default: false },
     file: { type: String, default: "" },
     fileName: { type: String, default: "" },
     sendAt: {
       type: Date,
       required: true,
-      index: true,
     },
     status: {
       type: String,
       enum: ["pending", "sending", "sent", "cancelled", "failed"],
       default: "pending",
-      index: true,
     },
     error: { type: String, default: "" },
     sentAt: { type: Date, default: null },
@@ -64,5 +74,15 @@ const scheduledMessageSchema = new mongoose.Schema(
 scheduledMessageSchema.index({ status: 1, sendAt: 1 });
 scheduledMessageSchema.index({ status: 1, sendingStartedAt: 1 });
 scheduledMessageSchema.index({ owner: 1, status: 1, sendAt: 1 });
+
+const { attachModerationDbGuard } = require("../utils/moderationService");
+attachModerationDbGuard(scheduledMessageSchema, {
+  fields: ["text", "fileName"],
+  surface: "db_guard",
+});
+const { attachMessageCryptoHooks } = require("../utils/messageCrypto");
+attachMessageCryptoHooks(scheduledMessageSchema, {
+  fields: ["text"],
+});
 
 module.exports = mongoose.model("ScheduledMessage", scheduledMessageSchema);

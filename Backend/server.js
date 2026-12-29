@@ -14,6 +14,7 @@ if (fs.existsSync(envPath)) {
 }
 
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
 const { Server } = require("socket.io");
 const sgMail = require("@sendgrid/mail");
 
@@ -27,7 +28,14 @@ const ChatMessage = require("./models/chatMessage");
 const { storeMediaPayload } = require("./utils/mediaStorage");
 const registerFeatureHandlers = require("./socket/registerFeatureHandlers");
 const { startBackgroundWorkers, stopBackgroundWorkers } = require("./socket/backgroundWorkers");
-const { signAuthToken, getSafeTokenVersion, isTokenRevokedForUser } = require("./utils/authTokens");
+const {
+  signAuthToken,
+  verifyAuthToken,
+  parseBearerToken,
+  getSafeTokenVersion,
+  isTokenRevokedForUser,
+  isSafeHttpUrl,
+} = require("./utils/authTokens");
 const MessageReport = require("./models/messageReport");
 const PairingSession = require("./models/pairingSession");
 const { fetchDirectConversationsForUser } = require("./controllers/user");
@@ -43,6 +51,23 @@ const {
   recordCallHistoryToChat,
   syncUnloggedCallsToChat,
 } = require("./utils/callHistory");
+const {
+  AUDIENCE_USER_SELECT,
+  resolveProfileForViewer,
+  sanitizeParticipantForViewer,
+} = require("./utils/audienceProfile");
+const {
+  enforceContentModeration,
+  emitBlockedEvent,
+  setBanDisconnectHook,
+} = require("./utils/moderationService");
+const {
+  isVerifiedClientE2EE,
+  decryptMessageForClient,
+  encryptTextAtRest,
+  computeSha8WordHash,
+  HASH_ALGORITHM,
+} = require("./utils/messageCrypto");
 
 const { getEmailConfigStatus } = require("./services/mailer");
 const { getSmsConfigStatus } = require("./services/sms");
@@ -114,14 +139,23 @@ if (!process.env.DBPASSWORD) {
   throw new Error("DBPASSWORD is missing");
 }
 
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.trim().length < 16) {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("JWT_SECRET must be set and at least 16 characters in production");
+  }
+  console.warn("WARNING: JWT_SECRET is missing or shorter than 16 characters.");
+}
+
 // ================================
 // MONGODB CONNECTION
 // ================================
 
-const DB = process.env.DBURI.replace("<DBPASSWORD>", process.env.DBPASSWORD);
+const DB = process.env.DBURI.replace(
+  "<DBPASSWORD>",
+  encodeURIComponent(process.env.DBPASSWORD)
+);
 
-// Don't expose password
-console.log("MongoDB URI:", DB.replace(process.env.DBPASSWORD, "********"));
+console.log("MongoDB URI: [configured]");
 
 // ================================
 // START SERVER
@@ -137,6 +171,46 @@ async function startServer() {
     });
 
     console.log("✅ MongoDB connection successful!");
+
+    // Migrate legacy non-sparse unique email_1 / non-unique phone_1 indexes so
+    // phone-only signups (no email field) never fail with E11000 dup key { email: null }.
+    try {
+      const existingIndexes = await User.collection.indexes();
+      const emailIdx = existingIndexes.find((idx) => idx.name === "email_1");
+      if (
+        emailIdx &&
+        (!emailIdx.unique || !emailIdx.partialFilterExpression?.email)
+      ) {
+        await User.collection.dropIndex("email_1");
+        await User.collection.createIndex(
+          { email: 1 },
+          {
+            name: "email_1",
+            unique: true,
+            partialFilterExpression: { email: { $type: "string" } },
+          }
+        );
+        console.log("✅ Migrated users.email_1 to unique partial string index");
+      }
+      const phoneIdx = existingIndexes.find((idx) => idx.name === "phone_1");
+      if (
+        phoneIdx &&
+        (!phoneIdx.unique || !phoneIdx.partialFilterExpression?.phone)
+      ) {
+        await User.collection.dropIndex("phone_1");
+        await User.collection.createIndex(
+          { phone: 1 },
+          {
+            name: "phone_1",
+            unique: true,
+            partialFilterExpression: { phone: { $type: "string" } },
+          }
+        );
+        console.log("✅ Migrated users.phone_1 to unique partial string index");
+      }
+    } catch (idxErr) {
+      console.warn("Index migration check warning:", idxErr?.message || idxErr);
+    }
 
     const port = process.env.PORT || 5000;
 
@@ -176,22 +250,36 @@ async function startServer() {
     });
 
     app.set("io", io);
+    setBanDisconnectHook(async (bannedUid, reason) => {
+      try {
+        io.to(bannedUid).to(`user_${bannedUid}`).emit("session_revoked", {
+          user_id: bannedUid,
+          reason,
+        });
+        io.in(bannedUid).disconnectSockets(true);
+        io.in(`user_${bannedUid}`).disconnectSockets(true);
+      } catch {}
+    });
     startBackgroundWorkers(io);
 
     server.listen(port, () => {
       console.log(`✅ App running on port ${port}`);
     });
 
-    // Graceful shutdown
+    // Graceful shutdown with forced timeout fallback so deploys never hang
+    let shuttingDown = false;
     const gracefulShutdown = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const forceTimer = setTimeout(() => process.exit(1), 10000);
+      if (typeof forceTimer.unref === "function") forceTimer.unref();
       try {
         stopBackgroundWorkers();
-        io.close();
-        server.close(() => {
+        io.close(() => {
           mongoose.connection.close(false).finally(() => process.exit(0));
         });
       } catch {
-        process.exit(0);
+        process.exit(1);
       }
     };
     process.on("SIGTERM", gracefulShutdown);
@@ -209,8 +297,11 @@ async function startServer() {
         const pairingId =
           socket.handshake.query?.pairing_id ||
           socket.handshake.auth?.pairing_id;
+        const pairingSecret =
+          socket.handshake.auth?.pairing_secret ||
+          socket.handshake.query?.pairing_secret;
 
-        // Allow temporary pairing socket ONLY for an existing, unexpired pending/scanned session
+        // Allow temporary pairing socket ONLY for an existing unexpired pending/scanned session with matching secret
         if (clientType === "qr_pairing" && pairingId) {
           const cleanPid = String(pairingId).trim();
           if (!/^[a-f0-9]{16,64}$/i.test(cleanPid)) {
@@ -220,34 +311,52 @@ async function startServer() {
             pairingId: cleanPid,
             status: { $in: ["pending", "scanned"] },
             expiresAt: { $gt: new Date() },
-          }).select("_id").lean();
+          })
+            .select("_id +pollSecretHash")
+            .lean();
           if (!session) {
             return next(new Error("Pairing session not found or expired"));
+          }
+          if (session.pollSecretHash) {
+            const suppliedHash = pairingSecret
+              ? crypto.createHash("sha256").update(String(pairingSecret).trim(), "utf8").digest("hex")
+              : "";
+            const bufA = Buffer.from(suppliedHash, "utf8");
+            const bufB = Buffer.from(session.pollSecretHash, "utf8");
+            if (!suppliedHash || bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+              return next(new Error("Invalid pairing secret"));
+            }
           }
           socket.isPairingSocket = true;
           socket.pairingId = cleanPid;
           return next();
         }
 
+        // Never accept JWTs in URL query string (prevents log/proxy leakage)
         const token =
           socket.handshake.auth?.token ||
-          socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, "") ||
-          socket.handshake.query?.token;
+          parseBearerToken(socket.handshake.headers?.authorization);
 
         if (token) {
           let decoded;
           try {
-            decoded = jwt.verify(token, process.env.JWT_SECRET);
+            decoded = verifyAuthToken(token);
           } catch (err) {
             return next(
               new Error(err.name === "TokenExpiredError" ? "jwt expired" : "Authentication error: Invalid token")
             );
           }
+          if (!decoded?.userId || !mongoose.Types.ObjectId.isValid(String(decoded.userId))) {
+            return next(new Error("Authentication error: Invalid user identifier"));
+          }
           const user = await User.findById(decoded.userId).select(
-            "+passwordChangedAt +security.tokenVersion activeSessions verified"
+            "+passwordChangedAt +security.tokenVersion activeSessions verified moderationBanned"
           );
           if (!user || !user.verified) {
             return next(new Error("Authentication error: User not found or unverified"));
+          }
+          if (user.moderationBanned) {
+            return next(new Error("This account has been suspended for safety policy violations."));
           }
           const rev = isTokenRevokedForUser(user, decoded);
           if (rev.revoked) {
@@ -259,13 +368,14 @@ async function startServer() {
           socket.user_id = String(user._id);
           socket.tokenVersion = getSafeTokenVersion(user);
           socket.sessionId = decoded.sid || null;
+          socket.data.sessionId = decoded.sid || null;
           return next();
         }
 
         // SECURITY: Require valid cryptographic JWT token for socket access
         return next(new Error("Authentication error: Valid token required"));
       } catch (err) {
-        console.error("Socket authentication error:", err);
+        console.error("Socket authentication error:", err?.message || err);
         return next(new Error("Authentication error"));
       }
     });
@@ -296,6 +406,38 @@ async function startServer() {
 
         // Remove fallback to handshake query user_id which can be spoofed
         socket.client_type = client_type;
+
+        // Per-socket sliding-window rate limiter to stop event flooding & DoS
+        const eventBuckets = new Map();
+        const RATE_LIMITS = {
+          text_message: { max: 20, windowMs: 10000 },
+          file_message: { max: 10, windowMs: 15000 },
+          group_send_message: { max: 20, windowMs: 10000 },
+          report_message: { max: 5, windowMs: 60000 },
+          typing_status: { max: 30, windowMs: 10000 },
+          get_messages: { max: 40, windowMs: 10000 },
+          app_presence_changed: { max: 20, windowMs: 10000 },
+          friend_request: { max: 10, windowMs: 60000 },
+          webrtc_signal: { max: 200, windowMs: 10000 },
+        };
+        socket.use(([eventName, ...rest], next) => {
+          const rule = RATE_LIMITS[eventName] || { max: 60, windowMs: 10000 };
+          const now = Date.now();
+          let bucket = eventBuckets.get(eventName);
+          if (!bucket || now - bucket.start > rule.windowMs) {
+            bucket = { start: now, count: 0 };
+            eventBuckets.set(eventName, bucket);
+          }
+          bucket.count += 1;
+          if (bucket.count > rule.max) {
+            const maybeCb = rest[rest.length - 1];
+            if (typeof maybeCb === "function") {
+              maybeCb({ status: "error", message: "Too many requests. Please slow down." });
+            }
+            return;
+          }
+          next();
+        });
 
         // Register extended feature socket handlers (typing, editing, pinning, polls, location, groups, listen together)
         registerFeatureHandlers(io, socket);
@@ -334,16 +476,19 @@ async function startServer() {
           try {
             const t = data?.token;
             if (!t || typeof t !== "string") return;
-            const dec = jwt.verify(t, process.env.JWT_SECRET);
+            const dec = verifyAuthToken(t);
             if (String(dec.userId) !== String(socket.user_id)) return; // Never let a socket change user identity!
-            const u = await User.findById(dec.userId).select("+passwordChangedAt +security.tokenVersion activeSessions");
-            if (!u || isTokenRevokedForUser(u, dec).revoked || u.changedPasswordAfter(dec.iat)) {
+            const u = await User.findById(dec.userId).select("+passwordChangedAt +security.tokenVersion activeSessions verified moderationBanned");
+            if (!u || !u.verified || u.moderationBanned || isTokenRevokedForUser(u, dec).revoked || u.changedPasswordAfter(dec.iat)) {
               socket.disconnect(true);
               return;
             }
             socket.tokenVersion = getSafeTokenVersion(u);
             socket.sessionId = dec.sid || null;
-          } catch {}
+            socket.data.sessionId = dec.sid || null;
+          } catch {
+            // Invalid token update ignored
+          }
         });
 
         let initializedUserId = null;
@@ -356,33 +501,55 @@ async function startServer() {
             const targetIdStr = targetUserId.toString();
             const targetObjId = new mongoose.Types.ObjectId(targetIdStr);
 
+            const meDoc = await User.findById(targetIdStr).select("blocked_users").lean();
+            const myBlockedSet = new Set((meDoc?.blocked_users || []).map(String));
+
             const pendingChats = await OneToOneMessage.find({
               participants: targetObjId,
               messages: {
                 $elemMatch: {
                   to: targetObjId,
                   status: "sent",
+                  deleted: { $ne: true },
                 },
               },
             })
               .select("_id participants")
+              .populate("participants", "_id blocked_users")
               .lean();
 
             if (!pendingChats.length) return;
 
-            const chatIds = pendingChats.map((c) => c._id);
+            const allowedChats = pendingChats.filter((chat) => {
+              const other = (chat.participants || []).find(
+                (p) => (p?._id || p)?.toString() !== targetIdStr
+              );
+              if (!other) return false;
+              const otherId = String(other._id || other);
+              if (myBlockedSet.has(otherId)) return false;
+              if ((other.blocked_users || []).some((b) => String(b) === targetIdStr)) return false;
+              return true;
+            });
+            if (!allowedChats.length) return;
+
+            const chatIds = allowedChats.map((c) => c._id);
 
             await OneToOneMessage.updateMany(
               { _id: { $in: chatIds } },
               { $set: { "messages.$[elem].status": "delivered" } },
               {
                 arrayFilters: [
-                  { "elem.to": targetObjId, "elem.status": "sent" },
+                  {
+                    "elem.to": targetObjId,
+                    "elem.status": "sent",
+                    "elem.deleted": { $ne: true },
+                    "elem.deleted_for": { $ne: targetObjId },
+                  },
                 ],
               }
             );
 
-            for (const chat of pendingChats) {
+            for (const chat of allowedChats) {
               (chat.participants || []).forEach((pId) => {
                 const pStr = (pId?._id || pId)?.toString();
                 if (pStr && pStr !== targetIdStr) {
@@ -407,6 +574,9 @@ async function startServer() {
             const targetObjId = new mongoose.Types.ObjectId(targetIdStr);
             const recentMsgCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
+            const meDoc = await User.findById(targetIdStr).select("blocked_users").lean();
+            const myBlockedSet = new Set((meDoc?.blocked_users || []).map(String));
+
             const pendingChats = await OneToOneMessage.find(
               {
                 participants: targetObjId,
@@ -415,6 +585,7 @@ async function startServer() {
                     to: targetObjId,
                     status: "sent",
                     seen: { $ne: true },
+                    deleted: { $ne: true },
                   },
                 },
               },
@@ -423,16 +594,25 @@ async function startServer() {
                 messages: { $slice: -25 },
               }
             )
-              .populate("participants", "firstName lastName avatar")
+              .populate("participants", `firstName lastName avatar privacy friends blocked_users ${AUDIENCE_USER_SELECT}`)
               .lean();
 
             if (!pendingChats.length) return;
 
+            const nowMs = Date.now();
             const alerts = [];
             for (const chat of pendingChats) {
-              const otherParticipant = (chat.participants || []).find(
+              const rawOther = (chat.participants || []).find(
                 (p) => (p?._id || p)?.toString() !== targetIdStr
               );
+              if (rawOther) {
+                const otherId = String(rawOther._id || rawOther);
+                if (myBlockedSet.has(otherId)) continue;
+                if ((rawOther.blocked_users || []).some((b) => String(b) === targetIdStr)) continue;
+              }
+              const otherParticipant = rawOther
+                ? resolveProfileForViewer(rawOther, targetIdStr, { respectPrivacy: true })
+                : null;
               const fallbackSenderName = otherParticipant
                 ? `${otherParticipant.firstName || ""} ${otherParticipant.lastName || ""}`.trim() || "Trackon"
                 : "Trackon";
@@ -440,7 +620,9 @@ async function startServer() {
               const unreadMsgs = (chat.messages || []).filter((m) => {
                 const toStr = (m?.to?._id || m?.to)?.toString();
                 if (toStr !== targetIdStr) return false;
-                if (m.seen || m.status !== "sent") return false;
+                if (m.seen || m.status !== "sent" || m.deleted) return false;
+                if (Array.isArray(m.deleted_for) && m.deleted_for.some((d) => String(d) === targetIdStr)) return false;
+                if (m.expiresAt && new Date(m.expiresAt).getTime() <= nowMs) return false;
                 const msgType = String(m.type || "Text").toLowerCase();
                 if (msgType === "call" && m.callVerdict !== "Missed") return false;
                 const createdAtMs = m.created_at ? new Date(m.created_at).getTime() : 0;
@@ -448,7 +630,12 @@ async function startServer() {
               });
 
               if (unreadMsgs.length === 0) continue;
-              const latestMsg = unreadMsgs[unreadMsgs.length - 1];
+              const rawLatest = unreadMsgs[unreadMsgs.length - 1];
+              const latestMsg = decryptMessageForClient(rawLatest);
+              if (latestMsg.viewOnce) {
+                latestMsg.file = "";
+                latestMsg.text = "View-once media";
+              }
               const fromIdStr = (latestMsg.from?._id || latestMsg.from || otherParticipant?._id || "").toString();
 
               alerts.push({
@@ -621,7 +808,7 @@ async function startServer() {
 
             const [to, fromUser] = await Promise.all([
               User.findById(toId).select("socket_id friends blocked_users verified"),
-              User.findById(fromId).select("socket_id firstName lastName avatar friends blocked_users"),
+              User.findById(fromId).select(`socket_id firstName lastName avatar friends blocked_users privacy ${AUDIENCE_USER_SELECT}`),
             ]);
 
             if (!to || !to.verified || !fromUser) {
@@ -665,17 +852,18 @@ async function startServer() {
               recipient: toId,
             });
 
+            const resolvedFrom = resolveProfileForViewer(fromUser, toId, { respectPrivacy: true });
             const requesterName =
-              `${fromUser.firstName || ""} ${fromUser.lastName || ""}`.trim() ||
+              `${resolvedFrom.firstName || ""} ${resolvedFrom.lastName || ""}`.trim() ||
               "Someone";
             const requestPayload = {
               message: `${requesterName} sent you a friend request`,
               request_id: request._id,
               sender: {
-                _id: fromUser._id,
-                firstName: fromUser.firstName,
-                lastName: fromUser.lastName,
-                avatar: fromUser.avatar,
+                _id: resolvedFrom._id,
+                firstName: resolvedFrom.firstName,
+                lastName: resolvedFrom.lastName,
+                avatar: resolvedFrom.avatar,
               },
             };
 
@@ -699,14 +887,11 @@ async function startServer() {
             const requestId = data?.request_id ? String(data.request_id) : "";
             if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) return;
 
-            const requestDoc = await FriendRequest.findById(requestId);
+            const requestDoc = await FriendRequest.findOneAndDelete({
+              _id: requestId,
+              recipient: authUid,
+            });
             if (!requestDoc) return;
-
-            // SECURITY: ONLY the recipient of the request can accept it!
-            if (String(requestDoc.recipient) !== authUid) {
-              console.warn(`Unauthorized accept_request attempt by ${authUid} on ${requestId}`);
-              return;
-            }
 
             const [sender, receiver] = await Promise.all([
               User.findById(requestDoc.sender),
@@ -722,24 +907,18 @@ async function startServer() {
               (sender.blocked_users || []).some((b) => String(b) === recipientIdStr) ||
               (receiver.blocked_users || []).some((b) => String(b) === senderIdStr)
             ) {
-              await FriendRequest.findByIdAndDelete(requestId);
               return;
             }
 
-            if (!sender.friends.some((id) => id.toString() === recipientIdStr)) {
-              sender.friends.push(requestDoc.recipient);
-            }
-            if (!receiver.friends.some((id) => id.toString() === senderIdStr)) {
-              receiver.friends.push(requestDoc.sender);
-            }
-
-            await Promise.all([sender.save(), receiver.save()]);
-            await FriendRequest.findByIdAndDelete(requestId);
+            await Promise.all([
+              User.updateOne({ _id: sender._id }, { $addToSet: { friends: receiver._id } }),
+              User.updateOne({ _id: receiver._id }, { $addToSet: { friends: sender._id } }),
+            ]);
 
             let conversation = await OneToOneMessage.findOne(
               { participants: { $size: 2, $all: [sender._id, receiver._id] } },
               { messages: { $slice: -25 } }
-            ).populate("participants", "firstName lastName _id status avatar about links");
+            ).populate("participants", `firstName lastName _id status avatar about links privacy friends ${AUDIENCE_USER_SELECT}`);
 
             if (!conversation) {
               const newChat = await OneToOneMessage.create({
@@ -748,23 +927,61 @@ async function startServer() {
               });
               conversation = await OneToOneMessage.findById(newChat._id).populate(
                 "participants",
-                "firstName lastName _id status avatar about links"
+                `firstName lastName _id status avatar about links privacy friends ${AUDIENCE_USER_SELECT}`
               );
             } else if (Array.isArray(conversation.deleted_for) && conversation.deleted_for.length > 0) {
               conversation.deleted_for = [];
               await conversation.save();
             }
 
-            const conversationObj = conversation
+            const baseConvObj = conversation
               ? conversation.toObject
                 ? conversation.toObject()
                 : JSON.parse(JSON.stringify(conversation))
               : null;
 
-            const senderName = `${sender.firstName || ""} ${sender.lastName || ""}`.trim() || "User";
-            const receiverName = `${receiver.firstName || ""} ${receiver.lastName || ""}`.trim() || "User";
+            const buildConvForViewer = (viewerId) => {
+              if (!baseConvObj) return null;
+              const nowMs = Date.now();
+              return {
+                ...baseConvObj,
+                participants: Array.isArray(baseConvObj.participants)
+                  ? baseConvObj.participants.map((p) =>
+                      sanitizeParticipantForViewer(p, viewerId, { respectPrivacy: true })
+                    )
+                  : [],
+                messages: Array.isArray(baseConvObj.messages)
+                  ? baseConvObj.messages
+                      .filter((m) => {
+                        if (m.expiresAt && new Date(m.expiresAt).getTime() <= nowMs) return false;
+                        if (Array.isArray(m.deleted_for) && m.deleted_for.some((u) => String(u) === String(viewerId))) return false;
+                        return true;
+                      })
+                      .map((m) => {
+                        const dec = decryptMessageForClient(m);
+                        if (dec.viewOnce && String(dec.from) !== String(viewerId) && Array.isArray(dec.viewedBy) && dec.viewedBy.some((u) => String(u) === String(viewerId))) {
+                          dec.file = "";
+                          dec.text = "Opened";
+                        }
+                        return dec;
+                      })
+                  : [],
+              };
+            };
 
-            const acceptedBy = {
+            const senderForReceiver = resolveProfileForViewer(sender, recipientIdStr, { respectPrivacy: true });
+            const receiverForSender = resolveProfileForViewer(receiver, senderIdStr, { respectPrivacy: true });
+            const senderName = `${senderForReceiver.firstName || ""} ${senderForReceiver.lastName || ""}`.trim() || "User";
+            const receiverName = `${receiverForSender.firstName || ""} ${receiverForSender.lastName || ""}`.trim() || "User";
+
+            const acceptedByForSender = {
+              _id: receiverForSender._id,
+              firstName: receiverForSender.firstName,
+              lastName: receiverForSender.lastName,
+              avatar: receiverForSender.avatar,
+            };
+
+            const acceptedBySelf = {
               _id: receiver._id,
               firstName: receiver.firstName,
               lastName: receiver.lastName,
@@ -775,16 +992,16 @@ async function startServer() {
               message: `${receiverName} accepted your friend request!`,
               request_id: requestId,
               friend_id: receiver._id,
-              accepted_by: acceptedBy,
-              conversation: conversationObj,
+              accepted_by: acceptedByForSender,
+              conversation: buildConvForViewer(senderIdStr),
             });
 
             io.to(recipientIdStr).to(`user_${recipientIdStr}`).emit("request_accepted", {
               message: `You and ${senderName} are now connected in chats!`,
               request_id: requestId,
               friend_id: sender._id,
-              accepted_by: acceptedBy,
-              conversation: conversationObj,
+              accepted_by: acceptedBySelf,
+              conversation: buildConvForViewer(recipientIdStr),
             });
           } catch (err) {
             console.error("accept_request error:", err);
@@ -854,7 +1071,7 @@ async function startServer() {
           }
         });
 
-        // Block User (unfriends both sides + deletes pending requests)
+        // Block User (unfriends both sides + deletes pending requests + notifies blocker's devices)
         socket.on("block_user", async (data) => {
           try {
             const target_user_id = data?.target_user_id ? String(data.target_user_id) : "";
@@ -875,7 +1092,7 @@ async function startServer() {
                   ],
                 }),
               ]);
-              socket.emit("user_blocked", { target_user_id });
+              io.to(myId).to(`user_${myId}`).emit("user_blocked", { target_user_id });
             }
           } catch (e) {
             console.error("block_user error:", e);
@@ -885,11 +1102,11 @@ async function startServer() {
         // Unblock User
         socket.on("unblock_user", async (data) => {
           try {
-            const { target_user_id } = data || {};
-            const myId = socket.user_id;
-            if (myId && target_user_id) {
+            const target_user_id = data?.target_user_id ? String(data.target_user_id) : "";
+            const myId = String(socket.user_id || "");
+            if (myId && target_user_id && mongoose.Types.ObjectId.isValid(target_user_id)) {
               await User.findByIdAndUpdate(myId, { $pull: { blocked_users: target_user_id } });
-              socket.emit("user_unblocked", { target_user_id });
+              io.to(myId).to(`user_${myId}`).emit("user_unblocked", { target_user_id });
             }
           } catch (e) {
             console.error("unblock_user error:", e);
@@ -973,7 +1190,7 @@ async function startServer() {
                             endedAt: Date.now(),
                           },
                         },
-                        { new: true }
+                        { returnDocument: "after" }
                       ).lean();
 
                       if (endedDoc) {
@@ -1037,39 +1254,42 @@ async function startServer() {
         socket.on("start_conversation", async (data) => {
           try {
             const { to } = data || {};
-            // SECURITY: Sender MUST be the authenticated socket user!
             const from = String(socket.user_id || "");
-            if (!to || !from || !mongoose.Types.ObjectId.isValid(String(to))) {
+            if (!to || !from || String(to) === from || !mongoose.Types.ObjectId.isValid(String(to))) {
               return;
             }
 
-            // Keep sender's socket_id up-to-date
-            await User.findByIdAndUpdate(from, {
-              socket_id: socket.id,
-              status: "Online",
-            });
+            if (socket.client_type !== "background") {
+              await User.findByIdAndUpdate(from, {
+                socket_id: socket.id,
+                status: "Online",
+              });
+            }
 
-            // Check block status before opening/creating conversation
             const [toDoc, fromDoc] = await Promise.all([
-              User.findById(to).select("blocked_users").lean(),
-              User.findById(from).select("blocked_users").lean(),
+              User.findById(to).select("blocked_users verified friends").lean(),
+              User.findById(from).select("blocked_users friends").lean(),
             ]);
+            if (!toDoc || !toDoc.verified || !fromDoc) {
+              return;
+            }
             if (
-              (toDoc?.blocked_users || []).some((b) => String(b) === from) ||
-              (fromDoc?.blocked_users || []).some((b) => String(b) === String(to))
+              (toDoc.blocked_users || []).some((b) => String(b) === from) ||
+              (fromDoc.blocked_users || []).some((b) => String(b) === String(to))
             ) {
               return;
             }
 
             let existing_conversation = await OneToOneMessage.findOne(
-              { participants: { $size: 2, $all: [to, from] } },
-              { messages: { $slice: -30 } }
-            ).populate("participants", "firstName lastName _id status avatar about links");
+              { participants: { $size: 2, $all: [to, from] } }
+            ).populate("participants", `firstName lastName _id status avatar about links privacy friends ${AUDIENCE_USER_SELECT}`);
 
-            console.log("Existing Conversation:", existing_conversation ? existing_conversation._id : null);
-
-            // if no existing conversation, create one
             if (!existing_conversation) {
+              const isFriend =
+                (fromDoc.friends || []).some((f) => String(f) === String(to)) ||
+                (toDoc.friends || []).some((f) => String(f) === from);
+              if (!isFriend) return;
+
               let new_chat = await OneToOneMessage.create({
                 participants: [to, from],
                 messages: [],
@@ -1077,26 +1297,38 @@ async function startServer() {
 
               existing_conversation = await OneToOneMessage.findById(new_chat._id).populate(
                 "participants",
-                "firstName lastName _id status avatar about links"
+                `firstName lastName _id status avatar about links privacy friends ${AUDIENCE_USER_SELECT}`
               );
-
-              console.log("Created new chat:", existing_conversation._id);
             }
 
             const formatForUser = (conv, targetUserId) => {
               const obj = conv.toObject ? conv.toObject() : JSON.parse(JSON.stringify(conv));
+              if (Array.isArray(obj.participants)) {
+                obj.participants = obj.participants.map((p) =>
+                  sanitizeParticipantForViewer(p, targetUserId, { respectPrivacy: true })
+                );
+              }
+              const nowMs = Date.now();
               if (obj.messages && Array.isArray(obj.messages)) {
-                obj.messages = obj.messages.filter((msg) => {
-                  if (msg.deleted_for && Array.isArray(msg.deleted_for)) {
-                    return !msg.deleted_for.some(
-                      (uid) => (uid?._id || uid)?.toString() === targetUserId?.toString()
-                    );
-                  }
-                  return true;
-                });
-                if (obj.messages.length > 25) {
-                  obj.messages = obj.messages.slice(-25);
-                }
+                obj.messages = obj.messages
+                  .filter((msg) => {
+                    if (msg.expiresAt && new Date(msg.expiresAt).getTime() <= nowMs) return false;
+                    if (msg.deleted_for && Array.isArray(msg.deleted_for)) {
+                      return !msg.deleted_for.some(
+                        (uid) => (uid?._id || uid)?.toString() === targetUserId?.toString()
+                      );
+                    }
+                    return true;
+                  })
+                  .slice(-25)
+                  .map((msg) => {
+                    const dec = decryptMessageForClient(msg);
+                    if (dec.viewOnce && String(dec.from) !== String(targetUserId) && Array.isArray(dec.viewedBy) && dec.viewedBy.some((u) => String(u) === String(targetUserId))) {
+                      dec.file = "";
+                      dec.text = "Opened";
+                    }
+                    return dec;
+                  });
               }
               obj.initiated_by = from.toString();
               return obj;
@@ -1108,7 +1340,6 @@ async function startServer() {
 
             const toPayload = formatForUser(existing_conversation, to);
             io.to(to.toString()).to(`user_${to}`).emit("start_chat", toPayload);
-            io.to(to.toString()).to(`user_${to}`).emit("open_chat", toPayload);
           } catch (err) {
             console.error("start_conversation error:", err);
           }
@@ -1143,7 +1374,17 @@ async function startServer() {
             const before = data?.before;
             const before_id = data?.before_id;
 
-            // Ensure any ended/stale unlogged calls for this chat are synced to OneToOneMessage on initial load
+            const isMember = await OneToOneMessage.exists({
+              _id: matchId,
+              participants: userObjId,
+            });
+            if (!isMember) {
+              if (typeof callback === "function") {
+                callback({ messages: [], has_more: false, cursor: null, before_id: null });
+              }
+              return;
+            }
+
             if (!before && !before_id) {
               await syncUnloggedCallsToChat({
                 userId: currentUserId,
@@ -1161,8 +1402,15 @@ async function startServer() {
               beforeObjId = new mongoose.Types.ObjectId(before);
             }
 
-            // Build filter condition for MongoDB aggregation
-            const filterConditions = [];
+            const nowDate = new Date();
+            const filterConditions = [
+              {
+                $or: [
+                  { $eq: [{ $ifNull: ["$$msg.expiresAt", null] }, null] },
+                  { $gt: ["$$msg.expiresAt", nowDate] },
+                ],
+              },
+            ];
             if (userObjId) {
               filterConditions.push({
                 $not: {
@@ -1227,7 +1475,7 @@ async function startServer() {
             }
 
             const convDoc = aggResult[0];
-            const messages = convDoc.messages || [];
+            const messages = (convDoc.messages || []).map(decryptMessageForClient);
             const totalCount = convDoc.total_count || 0;
             const hasMore = totalCount > messages.length;
             const oldestMsg = messages.length > 0 ? messages[0] : null;
@@ -1236,45 +1484,57 @@ async function startServer() {
               : null;
             const nextBeforeId = oldestMsg?._id ? oldestMsg._id.toString() : null;
 
-            // Background non-blocking atomic update to mark unseen messages for recipient
             if (userObjId) {
-              OneToOneMessage.updateOne(
-                { _id: matchId },
-                {
-                  $set: {
-                    "messages.$[elem].seen": true,
-                    "messages.$[elem].status": "seen",
-                    "messages.$[elem].seen_at": new Date(),
-                  },
-                },
-                {
-                  arrayFilters: [
+              User.findById(currentUserId)
+                .select("privacy.readReceipts blocked_users")
+                .lean()
+                .then(async (readerUser) => {
+                  const allowReceipt = readerUser?.privacy?.readReceipts !== false;
+                  const myBlockedSet = new Set((readerUser?.blocked_users || []).map(String));
+                  const otherId = (convDoc.participants || [])
+                    .map((p) => String(p?._id || p))
+                    .find((p) => p !== currentUserId);
+                  if (otherId && myBlockedSet.has(otherId)) return;
+
+                  if (!allowReceipt) {
+                    io.to(currentUserId).to(`user_${currentUserId}`).emit("messages_seen", {
+                      conversation_id: matchId.toString(),
+                      reader_id: currentUserId,
+                    });
+                    return;
+                  }
+
+                  const updateRes = await OneToOneMessage.updateOne(
+                    { _id: matchId },
                     {
-                      "elem.to": userObjId,
-                      "elem.seen": { $ne: true },
+                      $set: {
+                        "messages.$[elem].seen": true,
+                        "messages.$[elem].status": "seen",
+                        "messages.$[elem].seen_at": new Date(),
+                      },
                     },
-                  ],
-                }
-              )
-                .then(async (updateRes) => {
-                  if (updateRes.modifiedCount > 0) {
-                    // Enforce privacy.readReceipts in get_messages too!
-                    const readerUser = await User.findById(currentUserId)
-                      .select("privacy.readReceipts")
-                      .lean()
-                      .catch(() => null);
-                    const allowReceipt = readerUser?.privacy?.readReceipts !== false;
-                    if (allowReceipt) {
-                      (convDoc.participants || []).forEach((pId) => {
-                        const pStr = (pId?._id || pId)?.toString();
-                        if (pStr && pStr !== currentUserId) {
-                          io.to(pStr).to(`user_${pStr}`).emit("messages_seen", {
-                            conversation_id: matchId.toString(),
-                            reader_id: currentUserId,
-                          });
-                        }
-                      });
+                    {
+                      arrayFilters: [
+                        {
+                          "elem.to": userObjId,
+                          "elem.seen": { $ne: true },
+                          "elem.deleted": { $ne: true },
+                          "elem.deleted_for": { $ne: userObjId },
+                        },
+                      ],
                     }
+                  );
+
+                  if (updateRes.modifiedCount > 0) {
+                    (convDoc.participants || []).forEach((pId) => {
+                      const pStr = (pId?._id || pId)?.toString();
+                      if (pStr && pStr !== currentUserId) {
+                        io.to(pStr).to(`user_${pStr}`).emit("messages_seen", {
+                          conversation_id: matchId.toString(),
+                          reader_id: currentUserId,
+                        });
+                      }
+                    });
                     io.to(currentUserId).to(`user_${currentUserId}`).emit("messages_seen", {
                       conversation_id: matchId.toString(),
                       reader_id: currentUserId,
@@ -1327,6 +1587,24 @@ async function startServer() {
               .lean();
             if (!chat) return;
 
+            const readerUser = await User.findById(currentUserId)
+              .select("privacy.readReceipts blocked_users")
+              .lean();
+            const allowReadReceipt = readerUser?.privacy?.readReceipts !== false;
+            const myBlockedSet = new Set((readerUser?.blocked_users || []).map(String));
+            const otherId = (chat.participants || [])
+              .map((p) => String(p?._id || p))
+              .find((p) => p !== currentUserId);
+            if (otherId && myBlockedSet.has(otherId)) return;
+
+            if (!allowReadReceipt) {
+              io.to(currentUserId).to(`user_${currentUserId}`).emit("messages_seen", {
+                conversation_id: chat._id,
+                reader_id: currentUserId,
+              });
+              return;
+            }
+
             const result = await OneToOneMessage.updateOne(
               { _id: conversation_id },
               {
@@ -1341,30 +1619,25 @@ async function startServer() {
                   {
                     "elem.to": readerObjId,
                     "elem.seen": { $ne: true },
+                    "elem.deleted": { $ne: true },
+                    "elem.deleted_for": { $ne: readerObjId },
                   },
                 ],
               }
             );
 
             if (result.modifiedCount > 0) {
-              // Server-enforced Read Receipts privacy
-              const readerUser = await User.findById(currentUserId).select("privacy.readReceipts").lean();
-              const allowReadReceipt = readerUser?.privacy?.readReceipts !== false;
+              (chat.participants || []).forEach((pId) => {
+                const pStr = (pId?._id || pId)?.toString();
+                if (pStr && pStr !== currentUserId) {
+                  io.to(pStr).to(`user_${pStr}`).emit("messages_seen", {
+                    conversation_id: chat._id,
+                    reader_id: currentUserId,
+                  });
+                }
+              });
 
-              if (allowReadReceipt) {
-                (chat.participants || []).forEach((pId) => {
-                  const pStr = (pId?._id || pId)?.toString();
-                  if (pStr && pStr !== currentUserId) {
-                    io.to(pStr).emit("messages_seen", {
-                      conversation_id: chat._id,
-                      reader_id: currentUserId,
-                    });
-                  }
-                });
-              }
-
-              // Echo to reader's room so any other open devices/tabs clear unread badge
-              io.to(currentUserId).emit("messages_seen", {
+              io.to(currentUserId).to(`user_${currentUserId}`).emit("messages_seen", {
                 conversation_id: chat._id,
                 reader_id: currentUserId,
               });
@@ -1388,61 +1661,50 @@ async function startServer() {
             if (conversation_id && mongoose.Types.ObjectId.isValid(String(conversation_id))) {
               chat = await OneToOneMessage.findOne({ _id: conversation_id, participants: from });
               if (!chat) return;
-            }
-
-            if (!to && chat && Array.isArray(chat.participants) && from) {
-              const other = chat.participants.find(
+              const other = (chat.participants || []).find(
                 (p) => (p?._id || p)?.toString() !== from
               );
-              if (other) to = (other?._id || other)?.toString();
+              if (!other) return;
+              to = (other?._id || other).toString();
             }
 
-            if (!to || !from) {
-              console.log("text_message missing 'to' or 'from':", data);
+            if (!to || !from || String(to) === from || !mongoose.Types.ObjectId.isValid(String(to))) {
+              console.warn("text_message missing/invalid recipient");
+              return;
+            }
+            to = String(to);
+
+            const verifiedE2ee = isVerifiedClientE2EE(message, Boolean(data?.encrypted), data?.encryptionMeta);
+            const safeReply = typeof reply === "string" ? reply.slice(0, 1000) : "";
+            const modRes = await enforceContentModeration({
+              userId: from,
+              surface: "direct_message",
+              contentType: "text",
+              text: message,
+              extraTexts: safeReply ? [safeReply] : [],
+              skipTextIfEncrypted: verifiedE2ee,
+            });
+            if (!modRes.allowed) {
+              emitBlockedEvent(socket, {
+                ...modRes,
+                temp_id,
+                conversation_id: chat?._id || conversation_id,
+              });
               return;
             }
 
-            // Fetch to_user and from_user in parallel for maximum speed
             const [to_user, from_user] = await Promise.all([
               User.findById(to).select("firstName lastName avatar socket_id status blocked_users"),
-              User.findById(from).select("firstName lastName avatar socket_id status blocked_users"),
+              User.findById(from).select(`firstName lastName avatar socket_id status blocked_users privacy friends ${AUDIENCE_USER_SELECT}`),
             ]);
+            if (!to_user || !from_user) return;
 
-            // Privacy & Block protection: drop message if blocked
             if (
-              to_user?.blocked_users?.some((b) => b.toString() === from.toString()) ||
-              from_user?.blocked_users?.some((b) => b.toString() === to.toString())
+              to_user.blocked_users?.some((b) => b.toString() === from.toString()) ||
+              from_user.blocked_users?.some((b) => b.toString() === to.toString())
             ) {
-              console.log(`Message dropped: blocked between ${from} and ${to}`);
               return;
             }
-
-            const isRecipientOnline = to_user?.status === "Online" && Boolean(to_user?.socket_id);
-
-            const timerLookup = {
-              "24 Hours": 24 * 60 * 60 * 1000,
-              "24h": 24 * 60 * 60 * 1000,
-              "7 Days": 7 * 24 * 60 * 60 * 1000,
-              "7d": 7 * 24 * 60 * 60 * 1000,
-              "90 Days": 90 * 24 * 60 * 60 * 1000,
-              "90d": 90 * 24 * 60 * 60 * 1000,
-            };
-            const chatTimerMs = timerLookup[chat?.disappearingTimer] || 0;
-
-            const new_message = {
-              to,
-              from,
-              type: type || (reply ? "Reply" : "Text"),
-              text: message,
-              reply: reply || "",
-              forwarded: Boolean(data?.forwarded),
-              encrypted: Boolean(data?.encrypted),
-              encryptionMeta: data?.encryptionMeta || undefined,
-              expiresAt: chatTimerMs > 0 ? new Date(Date.now() + chatTimerMs) : null,
-              status: isRecipientOnline ? "delivered" : "sent",
-              seen: false,
-              created_at: Date.now(),
-            };
 
             if (!chat) {
               chat = await OneToOneMessage.findOne({
@@ -1457,6 +1719,51 @@ async function startServer() {
               });
             }
 
+            const isRecipientOnline = to_user.status === "Online" && Boolean(to_user.socket_id);
+
+            const timerLookup = {
+              "24 Hours": 24 * 60 * 60 * 1000,
+              "24h": 24 * 60 * 60 * 1000,
+              "7 Days": 7 * 24 * 60 * 60 * 1000,
+              "7d": 7 * 24 * 60 * 60 * 1000,
+              "90 Days": 90 * 24 * 60 * 60 * 1000,
+              "90d": 90 * 24 * 60 * 60 * 1000,
+            };
+            const chatTimerMs = timerLookup[chat.disappearingTimer] || 0;
+            const allowedTextTypes = new Set(["Text", "Link", "Reply"]);
+            const safeMsgType = allowedTextTypes.has(type)
+              ? type
+              : safeReply
+              ? "Reply"
+              : "Text";
+
+            const new_message = {
+              to,
+              from,
+              type: safeMsgType,
+              text: message,
+              reply: safeReply,
+              forwarded: Boolean(data?.forwarded),
+              encrypted: verifiedE2ee,
+              encryptionMeta: verifiedE2ee
+                ? {
+                    iv: String(data.encryptionMeta.iv || "").slice(0, 64),
+                    senderPublicKey:
+                      typeof data.encryptionMeta.senderPublicKey === "string"
+                        ? data.encryptionMeta.senderPublicKey.slice(0, 2048)
+                        : JSON.stringify(data.encryptionMeta.senderPublicKey).slice(0, 2048),
+                    recipientPublicKey:
+                      typeof data.encryptionMeta.recipientPublicKey === "string"
+                        ? data.encryptionMeta.recipientPublicKey.slice(0, 2048)
+                        : "",
+                  }
+                : undefined,
+              expiresAt: chatTimerMs > 0 ? new Date(Date.now() + chatTimerMs) : null,
+              status: isRecipientOnline ? "delivered" : "sent",
+              seen: false,
+              created_at: Date.now(),
+            };
+
             // If the chat was marked deleted for either user, unmark it so the new message appears
             if (chat.deleted_for && Array.isArray(chat.deleted_for)) {
               chat.deleted_for = chat.deleted_for.filter(
@@ -1468,7 +1775,9 @@ async function startServer() {
             await chat.save({ validateModifiedOnly: true });
 
             const raw_saved = chat.messages[chat.messages.length - 1];
-            const saved_message = raw_saved.toObject ? raw_saved.toObject() : JSON.parse(JSON.stringify(raw_saved));
+            const saved_message = decryptMessageForClient(
+              raw_saved.toObject ? raw_saved.toObject() : JSON.parse(JSON.stringify(raw_saved))
+            );
             if (temp_id) {
               saved_message.temp_id = temp_id;
             }
@@ -1487,21 +1796,29 @@ async function startServer() {
               createdAt: saved_message.created_at || new Date(),
             }).catch(() => {});
 
-            const senderInfo = {
+            const selfSenderInfo = {
               _id: from,
               name: `${from_user?.firstName || ""} ${from_user?.lastName || ""}`.trim() || "User",
               avatar: from_user?.avatar || "",
             };
-
-            const payload = {
-              conversation_id: chat._id,
-              message: saved_message,
-              sender: senderInfo,
+            const resolvedForRecipient = resolveProfileForViewer(from_user, to, { respectPrivacy: true });
+            const recipientSenderInfo = {
+              _id: from,
+              name: `${resolvedForRecipient?.firstName || ""} ${resolvedForRecipient?.lastName || ""}`.trim() || "User",
+              avatar: resolvedForRecipient?.avatar || "",
             };
 
-            // EMIT ONCE TO SENDER AND RECIPIENT (deduped via chained rooms)
-            io.to(from.toString()).to(`user_${from}`).emit("new_message", payload);
-            io.to(to.toString()).to(`user_${to}`).emit("new_message", payload);
+            // EMIT ONCE TO SENDER AND RECIPIENT (with recipient-scoped audience profile)
+            io.to(from.toString()).to(`user_${from}`).emit("new_message", {
+              conversation_id: chat._id,
+              message: saved_message,
+              sender: selfSenderInfo,
+            });
+            io.to(to.toString()).to(`user_${to}`).emit("new_message", {
+              conversation_id: chat._id,
+              message: saved_message,
+              sender: recipientSenderInfo,
+            });
 
             if (from) {
               User.findByIdAndUpdate(from, {
@@ -1516,8 +1833,8 @@ async function startServer() {
 
         socket.on("file_message", async (data, callback) => {
           try {
-            // data: {to, text, file, url, fileName, song, conversation_id, type, temp_id}
-            let { to, text, file, url, fileName, song, conversation_id, type, temp_id } = data || {};
+            // data: {to, text, file, url, fileName, song, conversation_id, type, temp_id, moderationFrames}
+            let { to, text, file, url, fileName, song, conversation_id, type, temp_id, moderationFrames } = data || {};
             // SECURITY: Sender MUST be the authenticated socket user!
             const from = String(socket.user_id || "");
 
@@ -1525,78 +1842,96 @@ async function startServer() {
             if (conversation_id && mongoose.Types.ObjectId.isValid(String(conversation_id))) {
               chat = await OneToOneMessage.findOne({ _id: conversation_id, participants: from });
               if (!chat) return;
-            }
-
-            if (!to && chat && Array.isArray(chat.participants) && from) {
-              const other = chat.participants.find(
+              const other = (chat.participants || []).find(
                 (p) => (p?._id || p)?.toString() !== from
               );
-              if (other) to = (other?._id || other)?.toString();
+              if (!other) return;
+              to = (other?._id || other).toString();
             }
 
-            if (!to || !from) {
-              console.log("file_message missing 'to' or 'from':", data);
+            if (!to || !from || String(to) === from || !mongoose.Types.ObjectId.isValid(String(to))) {
+              console.warn("file_message missing/invalid recipient");
               return;
             }
+            to = String(to);
 
-            // Fetch to_user and from_user in parallel for maximum speed
             const [to_user, from_user] = await Promise.all([
               User.findById(to).select("firstName lastName avatar socket_id status blocked_users"),
-              User.findById(from).select("firstName lastName avatar socket_id status blocked_users"),
+              User.findById(from).select(`firstName lastName avatar socket_id status blocked_users privacy friends ${AUDIENCE_USER_SELECT}`),
             ]);
+            if (!to_user || !from_user) return;
 
-            // Privacy & Block protection: drop message if blocked
             if (
-              to_user?.blocked_users?.some((b) => b.toString() === from.toString()) ||
-              from_user?.blocked_users?.some((b) => b.toString() === to.toString())
+              to_user.blocked_users?.some((b) => b.toString() === from.toString()) ||
+              from_user.blocked_users?.some((b) => b.toString() === to.toString())
             ) {
-              console.log(`Message dropped: blocked between ${from} and ${to}`);
               return;
             }
 
-            const isRecipientOnline = to_user?.status === "Online" && Boolean(to_user?.socket_id);
+            const isRecipientOnline = to_user.status === "Online" && Boolean(to_user.socket_id);
 
             const rawFilePayload = file || url || "";
+            const safeTextCaption = typeof text === "string" ? text.slice(0, 4000) : "";
+            const safeFileName = typeof fileName === "string" ? fileName.slice(0, 200) : "";
+            const safeTranscript = typeof data?.transcript === "string" ? data.transcript.slice(0, 4000) : "";
+            const safeSong =
+              song && typeof song === "object"
+                ? {
+                    title: typeof song.title === "string" ? song.title.trim().slice(0, 120) : "",
+                    artist: typeof song.artist === "string" ? song.artist.trim().slice(0, 120) : "",
+                    previewUrl: isSafeHttpUrl(song.previewUrl) ? String(song.previewUrl).trim().slice(0, 1000) : "",
+                    coverUrl: isSafeHttpUrl(song.coverUrl) ? String(song.coverUrl).trim().slice(0, 1000) : "",
+                    synthId: typeof song.synthId === "string" ? song.synthId.trim().slice(0, 60) : "",
+                  }
+                : undefined;
+
+            const inferredMediaKind =
+              type === "Voice" || type === "Audio"
+                ? "audio"
+                : typeof rawFilePayload === "string" && rawFilePayload.toLowerCase().startsWith("data:video/")
+                ? "video"
+                : typeof rawFilePayload === "string" && rawFilePayload.toLowerCase().startsWith("data:image/")
+                ? "image"
+                : type === "Document" || type === "Doc"
+                ? "document"
+                : "image";
+            const fileModRes = await enforceContentModeration({
+              userId: from,
+              surface: "direct_media",
+              contentType: inferredMediaKind,
+              text: safeTextCaption,
+              extraTexts: safeSong ? [safeSong.title, safeSong.artist].filter(Boolean) : [],
+              media: rawFilePayload,
+              fileName: safeFileName,
+              transcript: safeTranscript,
+              moderationFrames,
+            });
+            if (!fileModRes.allowed) {
+              emitBlockedEvent(
+                socket,
+                {
+                  ...fileModRes,
+                  temp_id,
+                  conversation_id: chat?._id || conversation_id,
+                },
+                callback
+              );
+              return;
+            }
+
             let storedFileUrl = rawFilePayload;
-            if (rawFilePayload && typeof rawFilePayload === "string" && rawFilePayload.startsWith("data:")) {
+            if (rawFilePayload && typeof rawFilePayload === "string" && rawFilePayload.trim().toLowerCase().startsWith("data:")) {
               const stored = await storeMediaPayload(rawFilePayload, {
                 folder: "trackon/messages",
                 resourceType: type === "Voice" || type === "Audio" ? "video" : "auto",
               });
               storedFileUrl = stored.url;
-            } else if (rawFilePayload && typeof rawFilePayload === "string" && !/^https?:\/\//i.test(rawFilePayload.trim())) {
+            } else if (rawFilePayload && typeof rawFilePayload === "string" && !isSafeHttpUrl(rawFilePayload)) {
               if (typeof callback === "function") {
                 callback({ status: "error", message: "Invalid media URL" });
               }
               return;
             }
-
-            const fileTimerLookup = {
-              "24 Hours": 24 * 60 * 60 * 1000,
-              "24h": 24 * 60 * 60 * 1000,
-              "7 Days": 7 * 24 * 60 * 60 * 1000,
-              "7d": 7 * 24 * 60 * 60 * 1000,
-              "90 Days": 90 * 24 * 60 * 60 * 1000,
-              "90d": 90 * 24 * 60 * 60 * 1000,
-            };
-            const fileChatTimerMs = fileTimerLookup[chat?.disappearingTimer] || 0;
-
-            const new_message = {
-              to,
-              from,
-              type: type || "Media",
-              text: text || "",
-              file: storedFileUrl,
-              fileName: fileName || "",
-              duration: data.duration || 0,
-              transcript: data.transcript || "",
-              viewOnce: Boolean(data.viewOnce),
-              song: song || undefined,
-              expiresAt: fileChatTimerMs > 0 ? new Date(Date.now() + fileChatTimerMs) : null,
-              status: isRecipientOnline ? "delivered" : "sent",
-              seen: false,
-              created_at: Date.now(),
-            };
 
             if (!chat) {
               chat = await OneToOneMessage.findOne({
@@ -1611,6 +1946,38 @@ async function startServer() {
               });
             }
 
+            const fileTimerLookup = {
+              "24 Hours": 24 * 60 * 60 * 1000,
+              "24h": 24 * 60 * 60 * 1000,
+              "7 Days": 7 * 24 * 60 * 60 * 1000,
+              "7d": 7 * 24 * 60 * 60 * 1000,
+              "90 Days": 90 * 24 * 60 * 60 * 1000,
+              "90d": 90 * 24 * 60 * 60 * 1000,
+            };
+            const fileChatTimerMs = fileTimerLookup[chat.disappearingTimer] || 0;
+            const allowedFileTypes = new Set(["Media", "Document", "Doc", "Sticker", "Voice", "Audio", "Link"]);
+            const safeFileMsgType = allowedFileTypes.has(type) ? type : "Media";
+            const safeDuration = Number.isFinite(Number(data?.duration))
+              ? Math.max(0, Math.min(3600, Number(data.duration)))
+              : 0;
+
+            const new_message = {
+              to,
+              from,
+              type: safeFileMsgType,
+              text: safeTextCaption,
+              file: storedFileUrl,
+              fileName: safeFileName,
+              duration: safeDuration,
+              transcript: safeTranscript,
+              viewOnce: Boolean(data?.viewOnce),
+              song: safeSong,
+              expiresAt: fileChatTimerMs > 0 ? new Date(Date.now() + fileChatTimerMs) : null,
+              status: isRecipientOnline ? "delivered" : "sent",
+              seen: false,
+              created_at: Date.now(),
+            };
+
             // If the chat was marked deleted for either user, unmark it so the new message appears
             if (chat.deleted_for && Array.isArray(chat.deleted_for)) {
               chat.deleted_for = chat.deleted_for.filter(
@@ -1622,7 +1989,9 @@ async function startServer() {
             await chat.save({ validateModifiedOnly: true });
 
             const raw_saved = chat.messages[chat.messages.length - 1];
-            const saved_message = raw_saved.toObject ? raw_saved.toObject() : JSON.parse(JSON.stringify(raw_saved));
+            const saved_message = decryptMessageForClient(
+              raw_saved.toObject ? raw_saved.toObject() : JSON.parse(JSON.stringify(raw_saved))
+            );
             if (temp_id) {
               saved_message.temp_id = temp_id;
             }
@@ -1641,21 +2010,29 @@ async function startServer() {
               createdAt: saved_message.created_at || new Date(),
             }).catch(() => {});
 
-            const senderInfo = {
+            const selfSenderInfo = {
               _id: from,
               name: `${from_user?.firstName || ""} ${from_user?.lastName || ""}`.trim() || "User",
               avatar: from_user?.avatar || "",
             };
-
-            const payload = {
-              conversation_id: chat._id,
-              message: saved_message,
-              sender: senderInfo,
+            const resolvedForRecipient = resolveProfileForViewer(from_user, to, { respectPrivacy: true });
+            const recipientSenderInfo = {
+              _id: from,
+              name: `${resolvedForRecipient?.firstName || ""} ${resolvedForRecipient?.lastName || ""}`.trim() || "User",
+              avatar: resolvedForRecipient?.avatar || "",
             };
 
-            // EMIT ONCE TO SENDER AND RECIPIENT (deduped via chained rooms)
-            io.to(from.toString()).to(`user_${from}`).emit("new_message", payload);
-            io.to(to.toString()).to(`user_${to}`).emit("new_message", payload);
+            // EMIT ONCE TO SENDER AND RECIPIENT (with recipient-scoped audience profile)
+            io.to(from.toString()).to(`user_${from}`).emit("new_message", {
+              conversation_id: chat._id,
+              message: saved_message,
+              sender: selfSenderInfo,
+            });
+            io.to(to.toString()).to(`user_${to}`).emit("new_message", {
+              conversation_id: chat._id,
+              message: saved_message,
+              sender: recipientSenderInfo,
+            });
 
             if (typeof callback === "function") {
               callback({ status: "success", message_id: saved_message._id });
@@ -1728,14 +2105,36 @@ async function startServer() {
 
               msg.deleted = true;
               msg.text = "";
+              msg.textHash = "";
               msg.file = "";
+              msg.fileName = "";
+              msg.transcript = "";
               msg.reply = "";
               msg.reaction = "";
+              msg.reactions = [];
+              msg.pinned = false;
+              msg.encryptionMeta = undefined;
               msg.poll = undefined;
               msg.location = undefined;
               msg.song = undefined;
+              chat.pinnedMessageIds = (chat.pinnedMessageIds || []).filter((id) => String(id) !== String(message_id));
               chat.markModified("messages");
               await chat.save();
+
+              ChatMessage.updateOne(
+                { legacyMessageId: String(message_id) },
+                {
+                  $set: {
+                    deleted: true,
+                    text: "",
+                    textHash: "",
+                    file: "",
+                    fileName: "",
+                    transcript: "",
+                    pinned: false,
+                  },
+                }
+              ).catch(() => {});
 
               let chain = null;
               for (const participantId of chat.participants) {
@@ -1777,6 +2176,12 @@ async function startServer() {
 
               if (allParticipantsDeleted) {
                 chat.messages.splice(msgIndex, 1);
+                ChatMessage.deleteOne({ legacyMessageId: String(message_id) }).catch(() => {});
+              } else {
+                ChatMessage.updateOne(
+                  { legacyMessageId: String(message_id) },
+                  { $addToSet: { deletedFor: currentUserId } }
+                ).catch(() => {});
               }
 
               chat.markModified("messages");
@@ -1856,6 +2261,12 @@ async function startServer() {
               );
             if (allParticipantsDeleted) {
               chat.messages = [];
+              ChatMessage.deleteMany({ conversationId: chat._id }).catch(() => {});
+            } else {
+              ChatMessage.updateMany(
+                { conversationId: chat._id },
+                { $addToSet: { deletedFor: currentUserId } }
+              ).catch(() => {});
             }
 
             chat.markModified("messages");
@@ -1932,6 +2343,10 @@ async function startServer() {
 
             chat.markModified("messages");
             await chat.save();
+            ChatMessage.updateMany(
+              { conversationId: chat._id },
+              { $addToSet: { deletedFor: currentUserId } }
+            ).catch(() => {});
 
             const convIdStr = chat._id.toString();
             io.to(currentUserId).to(`user_${currentUserId}`).emit("chat_cleared", {
@@ -1960,9 +2375,9 @@ async function startServer() {
             if (!chat) return;
 
             const msg = chat.messages.id(message_id);
-            if (!msg) return;
+            if (!msg || msg.deleted) return;
 
-            const safeReaction = String(reaction || "").slice(0, 8);
+            const safeReaction = Array.from(String(reaction || "")).slice(0, 4).join("");
             msg.reaction = msg.reaction === safeReaction ? "" : safeReaction;
             await chat.save({ validateModifiedOnly: true });
 
@@ -1995,7 +2410,7 @@ async function startServer() {
             if (!chat) return;
 
             const msg = chat.messages.id(message_id);
-            if (!msg) return;
+            if (!msg || msg.deleted) return;
 
             msg.starred = !msg.starred;
             await chat.save({ validateModifiedOnly: true });
@@ -2016,16 +2431,42 @@ async function startServer() {
           }
         });
 
-        // Report Message (Persisted to MongoDB MessageReport collection!)
         socket.on("report_message", async (data, callback) => {
           try {
             const authUid = String(socket.user_id || "");
-            const { conversation_id, message_id, reason = "Reported by user", reported_user_id } = data || {};
+            const { conversation_id, message_id, reason = "Reported by user" } = data || {};
+            if (!conversation_id || !mongoose.Types.ObjectId.isValid(String(conversation_id))) {
+              if (typeof callback === "function") callback({ status: "error", message: "Invalid conversation ID" });
+              return;
+            }
+            const conv = await OneToOneMessage.findOne({ _id: conversation_id, participants: authUid })
+              .select("participants messages._id messages.from")
+              .lean();
+            if (!conv) {
+              if (typeof callback === "function") callback({ status: "error", message: "Not authorized to report this conversation" });
+              return;
+            }
+            const msgIdStr = String(message_id || "").slice(0, 80);
+            let derivedReportedUser = null;
+            if (msgIdStr) {
+              const targetMsg = (conv.messages || []).find((m) => String(m._id) === msgIdStr);
+              if (!targetMsg) {
+                if (typeof callback === "function") callback({ status: "error", message: "Message not found" });
+                return;
+              }
+              derivedReportedUser = targetMsg.from || null;
+            } else {
+              derivedReportedUser = (conv.participants || []).find((p) => String(p) !== authUid) || null;
+            }
+            if (derivedReportedUser && String(derivedReportedUser) === authUid) {
+              if (typeof callback === "function") callback({ status: "error", message: "Cannot report yourself" });
+              return;
+            }
             await MessageReport.create({
               reporter: authUid,
-              conversationId: mongoose.Types.ObjectId.isValid(String(conversation_id || "")) ? conversation_id : null,
-              messageId: String(message_id || "").slice(0, 80),
-              reportedUser: mongoose.Types.ObjectId.isValid(String(reported_user_id || "")) ? reported_user_id : null,
+              conversationId: conv._id,
+              messageId: msgIdStr,
+              reportedUser: derivedReportedUser,
               reason: String(reason || "Reported by user").trim().slice(0, 500),
             });
             if (typeof callback === "function") {
@@ -2035,7 +2476,13 @@ async function startServer() {
               });
             }
           } catch (err) {
-            console.error("report_message error:", err);
+            if (err?.code === 11000) {
+              if (typeof callback === "function") {
+                callback({ status: "success", message: "You already reported this message. Thank you." });
+              }
+              return;
+            }
+            console.error("report_message error:", err?.message || err);
             if (typeof callback === "function") {
               callback({ status: "error", message: "Could not save report." });
             }
@@ -2102,7 +2549,7 @@ async function startServer() {
           let updated = await CallModel.findOneAndUpdate(
             { _id: roomID, status: { $ne: "Ended" }, verdict: "Accepted" },
             { $set: { status: "Ended", endedAt: nowTs } },
-            { new: true }
+            { returnDocument: "after" }
           ).lean();
           if (updated) return updated;
 
@@ -2114,7 +2561,7 @@ async function startServer() {
               verdict: { $in: ["Denied", "Missed", "Busy"] },
             },
             { $set: { status: "Ended", endedAt: nowTs } },
-            { new: true }
+            { returnDocument: "after" }
           ).lean();
           if (updated) return updated;
 
@@ -2128,7 +2575,7 @@ async function startServer() {
                 endedAt: nowTs,
               },
             },
-            { new: true }
+            { returnDocument: "after" }
           ).lean();
           if (updated) return updated;
 
@@ -2136,19 +2583,33 @@ async function startServer() {
           return CallModel.findById(roomID).lean();
         };
 
-        // Relay WebRTC SDP Offer / Answer / ICE Candidate / Media State (STRICT participant check!)
+        // Relay WebRTC SDP Offer / Answer / ICE Candidate / Media State (allowlisted fields only!)
         socket.on("webrtc_signal", async (data) => {
           try {
             const authUid = String(socket.user_id || "");
             const cleanRoom = extractIdString(data?.roomID);
             const targetId = extractIdString(data?.to);
-            if (!authUid || !cleanRoom) return;
+            if (!authUid || !cleanRoom || !data || typeof data !== "object") return;
 
             const check = await isCallParticipant(cleanRoom, authUid);
             if (!check.allowed) return;
             const callDoc = check.callDoc;
 
-            const payload = { ...data, roomID: cleanRoom, from: authUid };
+            const payload = {
+              roomID: cleanRoom,
+              from: authUid,
+              to: targetId || undefined,
+              type: typeof data.type === "string" ? data.type.slice(0, 40) : undefined,
+              sdp: typeof data.sdp === "string" ? data.sdp.slice(0, 65536) : data.sdp && typeof data.sdp === "object" ? data.sdp : undefined,
+              offer: data.offer,
+              answer: data.answer,
+              candidate: data.candidate,
+              muted: typeof data.muted === "boolean" ? data.muted : undefined,
+              videoEnabled: typeof data.videoEnabled === "boolean" ? data.videoEnabled : undefined,
+              screenSharing: typeof data.screenSharing === "boolean" ? data.screenSharing : undefined,
+              callType: data.callType === "video" ? "video" : data.callType === "audio" ? "audio" : undefined,
+              signalId: typeof data.signalId === "string" ? data.signalId.slice(0, 80) : undefined,
+            };
             socket.to(`call_${cleanRoom}`).emit("webrtc_signal", payload);
 
             const peerIds = new Set((callDoc.participants || []).map((p) => String(p)));
@@ -2162,11 +2623,11 @@ async function startServer() {
           }
         });
 
-        // Relay explicit call ended event (STRICT participant check!)
+        // Relay explicit call ended event (STRICT participant check + DB-derived cancelledByCaller!)
         socket.on("webrtc_call_ended", async (data) => {
           try {
             const authUid = String(socket.user_id || "");
-            const { callType, cancelledByCaller } = data || {};
+            const { callType } = data || {};
             const roomID = extractIdString(data?.roomID || data?.call_id);
             if (!authUid || !roomID || !mongoose.Types.ObjectId.isValid(roomID)) return;
 
@@ -2175,19 +2636,20 @@ async function startServer() {
 
             const resolvedType = check.callType || (callType === "video" ? "video" : "audio");
             const existing = check.callDoc;
+            const isCaller = existing && String(existing.from) === authUid;
             if (existing && (!existing.chatLogged || existing.status !== "Ended")) {
               const TargetModel = resolvedType === "video" ? VideoCall : AudioCall;
               const endedDoc = await finalizeCallAtomic(
                 TargetModel,
                 roomID,
-                cancelledByCaller ? "Missed" : "Denied"
+                isCaller ? "Missed" : "Denied"
               );
               if (endedDoc && !endedDoc.chatLogged) {
                 await insertCallMessageToChat(endedDoc, resolvedType);
               }
             }
 
-            const safeEndPayload = { ...data, roomID, call_id: roomID, from: authUid };
+            const safeEndPayload = { roomID, call_id: roomID, callType: resolvedType, cancelledByCaller: isCaller, from: authUid };
             socket.to(`call_${roomID}`).emit("webrtc_call_ended", safeEndPayload);
             for (const p of existing?.participants || []) {
               const pStr = String(p);
@@ -2209,44 +2671,39 @@ async function startServer() {
           const roomID = extractIdString(data?.roomID || data?.call_id);
           const toCandidate = data?.to;
 
-          if (!from || (!toCandidate && !roomID)) return;
+          if (!from || !roomID || !mongoose.Types.ObjectId.isValid(roomID)) return;
 
-          let existingCall = null;
-          if (roomID && mongoose.Types.ObjectId.isValid(roomID)) {
-            existingCall = await CallModel.findById(roomID).lean();
-            if (existingCall) {
-              const isPart =
-                String(existingCall.from) === from ||
-                String(existingCall.to) === from ||
-                (existingCall.participants || []).some((p) => String(p) === from);
-              if (!isPart || existingCall.status === "Ended") {
-                return;
-              }
-            }
-            socket.join(`call_${roomID}`);
-          }
+          const existingCall = await CallModel.findById(roomID).lean();
+          if (!existingCall || existingCall.status === "Ended") return;
+          const isPart =
+            String(existingCall.from) === from ||
+            String(existingCall.to) === from ||
+            (existingCall.participants || []).some((p) => String(p) === from);
+          if (!isPart) return;
 
           const [from_user, resolved] = await Promise.all([
             User.findById(from)
-              .select("_id firstName lastName avatar socket_id status blocked_users")
+              .select(`_id firstName lastName avatar socket_id status blocked_users moderationBanned privacy friends ${AUDIENCE_USER_SELECT}`)
               .lean(),
-            resolveCallRecipient(from, toCandidate, existingCall),
+            resolveCallRecipient(from, toCandidate || existingCall.to, existingCall),
           ]);
 
           const { targetTo, toUser: to_user } = resolved;
-          if (!from_user || !to_user || !targetTo || targetTo === from) {
+          if (!from_user || from_user.moderationBanned || !to_user || !targetTo || targetTo === from) {
             return;
           }
 
           if (hasBlockBetweenUsers(to_user, from_user)) {
-            socket.emit(busyEvent, { ...data });
+            socket.emit(busyEvent, { roomID, call_id: roomID });
             return;
           }
+
+          socket.join(`call_${roomID}`);
 
           await dispatchIncomingCallNotification({
             io,
             callType,
-            roomID: roomID || existingCall?._id?.toString(),
+            roomID: existingCall._id.toString(),
             fromUserId: from,
             toUserId: targetTo,
             fromUser: from_user,
@@ -2277,19 +2734,23 @@ async function startServer() {
 
           let callDoc = existingCheck;
           if (!data?.webrtc_signal) {
-            if (existingCheck.status === "Ended" && existingCheck.verdict !== "Accepted") {
+            // Only the callee (non-caller) may accept an incoming call; atomic guard prevents resurrecting Ended calls!
+            if (String(existingCheck.from) === currentUid) return;
+            callDoc = await CallModel.findOneAndUpdate(
+              { _id: roomID, status: "Ongoing" },
+              {
+                $set: {
+                  verdict: "Accepted",
+                  status: "Ongoing",
+                  acceptedAt: existingCheck.acceptedAt || Date.now(),
+                },
+              },
+              { returnDocument: "after" }
+            ).lean();
+            if (!callDoc) {
               socket.emit(deniedEvent, { roomID, call_id: roomID });
               return;
             }
-            callDoc = await CallModel.findByIdAndUpdate(
-              roomID,
-              {
-                verdict: "Accepted",
-                status: "Ongoing",
-                acceptedAt: existingCheck.acceptedAt || Date.now(),
-              },
-              { new: true }
-            ).lean();
           }
 
           let targetId = extractIdString(data?.streamID || data?.to || data?.from_user?._id);
@@ -2325,13 +2786,15 @@ async function startServer() {
             (existingCheck.participants || []).some((p) => String(p) === authUid);
           if (!isPart) return;
 
+          const isCaller = String(existingCheck.from) === authUid;
           const call = await finalizeCallAtomic(
             CallModel,
             roomID,
-            data?.cancelledByCaller ? "Missed" : "Denied"
+            isCaller ? "Missed" : "Denied"
           );
 
-          socket.to(`call_${roomID}`).emit(deniedEvent, { ...data, roomID, call_id: roomID, from: authUid });
+          const safeDenied = { roomID, call_id: roomID, cancelledByCaller: isCaller, from: authUid };
+          socket.to(`call_${roomID}`).emit(deniedEvent, safeDenied);
 
           if (call && !call.chatLogged) {
             await insertCallMessageToChat(call, callType);
@@ -2342,15 +2805,10 @@ async function startServer() {
             call.participants.forEach((p) => {
               if (p) targetIds.add(p.toString());
             });
-          } else {
-            const fallbackId = extractIdString(
-              data?.streamID || data?.to || data?.from_user?._id || data?.from
-            );
-            if (fallbackId) targetIds.add(fallbackId);
           }
 
           for (const pid of targetIds) {
-            await emitToUser(pid, deniedEvent, data, socket.id);
+            await emitToUser(pid, deniedEvent, safeDenied, socket.id);
           }
         };
 
@@ -2363,7 +2821,7 @@ async function startServer() {
           const roomID = extractIdString(data?.call_id || data?.roomID);
           if (!authUid || !roomID || !mongoose.Types.ObjectId.isValid(roomID)) return;
 
-          const existingCheck = await CallModel.findById(roomID).select("from to participants").lean();
+          const existingCheck = await CallModel.findById(roomID).select("from to participants status verdict").lean();
           if (!existingCheck) return;
           const isPart =
             String(existingCheck.from) === authUid ||
@@ -2371,16 +2829,21 @@ async function startServer() {
             (existingCheck.participants || []).some((p) => String(p) === authUid);
           if (!isPart) return;
 
-          socket.to(`call_${roomID}`).emit(missedEvent, data);
+          // Update DB BEFORE emitting missedEvent so Accepted calls are never emitted as Missed
+          const call = await finalizeCallAtomic(CallModel, roomID, "Missed");
+          if (call && call.verdict === "Accepted") return;
+
+          if (call && !call.chatLogged) {
+            await insertCallMessageToChat(call, callType);
+          }
+
+          const safeMissed = { roomID, call_id: roomID, from: String(existingCheck.from), to: String(existingCheck.to) };
+          socket.to(`call_${roomID}`).emit(missedEvent, safeMissed);
           const peerIds = new Set((existingCheck.participants || []).map((p) => String(p)));
           if (existingCheck.to) peerIds.add(String(existingCheck.to));
           if (existingCheck.from) peerIds.add(String(existingCheck.from));
           for (const pid of peerIds) {
-            if (pid !== authUid) await emitToUser(pid, missedEvent, data, socket.id);
-          }
-          const call = await finalizeCallAtomic(CallModel, roomID, "Missed");
-          if (call && !call.chatLogged) {
-            await insertCallMessageToChat(call, callType);
+            if (pid !== authUid) await emitToUser(pid, missedEvent, safeMissed, socket.id);
           }
         };
 
@@ -2396,8 +2859,9 @@ async function startServer() {
 
           const existingCheck = await CallModel.findById(roomID).select("from to participants").lean();
           if (!existingCheck) return;
+          // Only the callee can mark an incoming call as Busy
+          if (String(existingCheck.from) === currentUid) return;
           const isPart =
-            String(existingCheck.from) === currentUid ||
             String(existingCheck.to) === currentUid ||
             (existingCheck.participants || []).some((p) => String(p) === currentUid);
           if (!isPart) return;
@@ -2408,26 +2872,12 @@ async function startServer() {
             await insertCallMessageToChat(call, callType);
           }
 
-          let callerId = call?.from?.toString() || "";
-          if (!callerId) {
-            const rawFrom = extractIdString(callDetails?.from);
-            const rawTo = extractIdString(callDetails?.to);
-            callerId = extractIdString(
-              callDetails?.streamID ||
-                callDetails?.from_user?._id ||
-                (rawFrom && currentUid && rawFrom === currentUid ? rawTo : rawFrom)
-            );
-          }
-
+          const callerId = call?.from?.toString() || String(existingCheck.from || "");
           if (callerId && callerId !== currentUid) {
             await emitToUser(
               callerId,
               deniedEvent,
-              {
-                ...callDetails,
-                ...(roomID ? { roomID, call_id: roomID } : {}),
-                busy: true,
-              },
+              { roomID, call_id: roomID, from: currentUid, busy: true },
               socket.id
             );
           }
@@ -2495,20 +2945,22 @@ async function startServer() {
 
         socket.on("end", async () => {
           try {
-            // SECURITY: strictly use authenticated socket.user_id (never disconnect/offline another user!)
             const uid = String(socket.user_id || "");
             if (uid && mongoose.Types.ObjectId.isValid(uid)) {
-              await User.findByIdAndUpdate(uid, {
-                status: "Offline",
-                lastSeen: new Date(),
-                $unset: {
-                  socket_id: 1,
-                },
-              });
-              broadcastUserStatus(uid, "Offline");
+              const allSockets = await io.in(uid).fetchSockets();
+              const remainingInteractive = allSockets.filter(
+                (s) => s.id !== socket.id && s.client_type !== "background"
+              );
+              if (remainingInteractive.length === 0) {
+                await User.findByIdAndUpdate(uid, {
+                  status: "Offline",
+                  lastSeen: new Date(),
+                  $unset: { socket_id: 1 },
+                });
+                broadcastUserStatus(uid, "Offline");
+              }
             }
 
-            console.log("Closing connection for user:", uid);
             socket.disconnect(true);
           } catch (err) {
             console.error("end error:", err);

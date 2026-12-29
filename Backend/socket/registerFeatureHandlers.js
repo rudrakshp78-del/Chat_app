@@ -6,14 +6,29 @@ const GroupMessage = require("../models/groupMessage");
 const User = require("../models/user");
 const { storeMediaPayload } = require("../utils/mediaStorage");
 const { isSafeHttpUrl } = require("../utils/authTokens");
+const {
+  AUDIENCE_USER_SELECT,
+  resolveProfileForViewer,
+  emitEventWithAudienceProfile,
+} = require("../utils/audienceProfile");
+const {
+  enforceContentModeration,
+  emitBlockedEvent,
+} = require("../utils/moderationService");
+const {
+  isVerifiedClientE2EE,
+  decryptMessageForClient,
+  decryptTextAtRest,
+  encryptTextAtRest,
+  computeSha8WordHash,
+  HASH_ALGORITHM,
+} = require("../utils/messageCrypto");
 
 const isValidId = (id) => id && mongoose.Types.ObjectId.isValid(String(id));
 
 const TIMER_MS_MAP = {
   Off: 0,
   permanent: 0,
-  "After Viewing": -1,
-  after_view: -1,
   "24 Hours": 24 * 60 * 60 * 1000,
   "24h": 24 * 60 * 60 * 1000,
   "7 Days": 7 * 24 * 60 * 60 * 1000,
@@ -87,7 +102,16 @@ module.exports = function registerFeatureHandlers(io, socket) {
         return;
       }
       if (to && isValidId(to)) {
+        if (conversation_id && isValidId(conversation_id)) {
+          const okConv = await OneToOneMessage.exists({
+            _id: conversation_id,
+            participants: { $all: [userId, to] },
+          });
+          if (!okConv) return;
+        }
         if (await isBlockedBetween(userId, to)) return;
+        const me = await User.findById(userId).select("privacy.lastSeen").lean();
+        if (me?.privacy?.lastSeen === "Nobody") return;
         emitToUserRooms(io, [to], "typing_status", payload);
       }
     } catch (err) {
@@ -108,7 +132,10 @@ module.exports = function registerFeatureHandlers(io, socket) {
       const conv = await OneToOneMessage.findOne({ _id: conversation_id, participants: userId });
       if (!conv) return;
       const msg = conv.messages.id(message_id);
-      if (!msg) return;
+      if (!msg || msg.deleted || msg.viewOnce || ["Call", "Poll", "Location"].includes(msg.type)) {
+        if (typeof callback === "function") callback({ status: "error", message: "This message cannot be edited" });
+        return;
+      }
       if (String(msg.from) !== userId) {
         if (typeof callback === "function") callback({ status: "error", message: "You can only edit your own messages" });
         return;
@@ -117,16 +144,41 @@ module.exports = function registerFeatureHandlers(io, socket) {
         if (typeof callback === "function") callback({ status: "error", message: "Edit window (15 min) has expired" });
         return;
       }
+      const verifiedE2eeEdit = isVerifiedClientE2EE(clean, Boolean(msg.encrypted), msg.encryptionMeta);
+      const editModRes = await enforceContentModeration({
+        userId,
+        surface: "direct_edit",
+        contentType: "text",
+        text: clean,
+        skipTextIfEncrypted: verifiedE2eeEdit,
+        skipBurstCheck: true,
+      });
+      if (!editModRes.allowed) {
+        emitBlockedEvent(socket, { ...editModRes, conversation_id, message_id }, callback);
+        return;
+      }
       msg.text = clean;
       msg.edited = true;
       msg.editedAt = new Date();
       conv.markModified("messages");
       await conv.save();
 
+      // Explicitly encrypt and re-hash because updateOne bypasses Mongoose pre("save") hooks!
+      const encText = encryptTextAtRest(clean, Boolean(msg.encrypted));
+      const newHash = computeSha8WordHash(clean);
       ChatMessage.updateOne(
         { legacyMessageId: String(message_id) },
-        { $set: { text: clean, edited: true, editedAt: msg.editedAt } }
-      ).catch(() => {});
+        {
+          $set: {
+            text: encText,
+            textHash: newHash,
+            hashAlgorithm: HASH_ALGORITHM,
+            atRestEncrypted: true,
+            edited: true,
+            editedAt: msg.editedAt,
+          },
+        }
+      ).catch((e) => console.warn("ChatMessage edit mirror warn:", e?.message || e));
 
       const payload = {
         conversation_id: String(conversation_id),
@@ -164,7 +216,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
         conversation_id: String(conversation_id),
         message_id: String(message_id),
         pinned: msg.pinned,
-        text: msg.text || msg.fileName || "Message",
+        text: decryptTextAtRest(msg.text) || msg.fileName || "Message",
       };
       emitToUserRooms(io, conv.participants, "message_pinned", payload);
       if (typeof callback === "function") callback({ status: "success", data: payload });
@@ -188,7 +240,26 @@ module.exports = function registerFeatureHandlers(io, socket) {
       }
       if (String(msg.from) !== userId) {
         msg.file = "";
+        msg.fileName = "";
+        msg.transcript = "";
+        msg.song = undefined;
+        msg.location = undefined;
         msg.text = "Opened";
+        ChatMessage.updateOne(
+          { legacyMessageId: String(message_id) },
+          {
+            $set: {
+              file: "",
+              fileName: "",
+              transcript: "",
+              text: encryptTextAtRest("Opened"),
+              textHash: computeSha8WordHash("Opened"),
+              hashAlgorithm: HASH_ALGORITHM,
+              atRestEncrypted: true,
+            },
+            $addToSet: { viewedBy: userId },
+          }
+        ).catch(() => {});
       }
       conv.markModified("messages");
       await conv.save();
@@ -225,7 +296,10 @@ module.exports = function registerFeatureHandlers(io, socket) {
       }
 
       const cleanOpts = options
-        .map((t) => ({ text: String(t || "").trim().slice(0, 160), votes: [] }))
+        .map((t) => ({
+          text: String(typeof t === "string" ? t : t?.text || "").trim().slice(0, 160),
+          votes: [],
+        }))
         .filter((o) => o.text)
         .slice(0, 10);
       if (cleanOpts.length < 2) {
@@ -233,9 +307,21 @@ module.exports = function registerFeatureHandlers(io, socket) {
         return;
       }
 
+      const pollModRes = await enforceContentModeration({
+        userId,
+        surface: "poll",
+        contentType: "text",
+        text: String(question || ""),
+        extraTexts: cleanOpts.map((o) => o.text),
+      });
+      if (!pollModRes.allowed) {
+        emitBlockedEvent(socket, { ...pollModRes, conversation_id }, callback);
+        return;
+      }
+
       const timerMs = TIMER_MS_MAP[conv.disappearingTimer] || 0;
       const [senderUser, recUser] = await Promise.all([
-        User.findById(userId).select("_id firstName lastName avatar").lean(),
+        User.findById(userId).select(`_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`).lean(),
         User.findById(recipient).select("status socket_id").lean(),
       ]);
 
@@ -259,7 +345,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
       );
       conv.messages.push(newMsg);
       await conv.save();
-      const saved = conv.messages[conv.messages.length - 1];
+      const saved = decryptMessageForClient(conv.messages[conv.messages.length - 1]);
 
       ChatMessage.create({
         conversationId: conv._id,
@@ -272,14 +358,26 @@ module.exports = function registerFeatureHandlers(io, socket) {
         status: newMsg.status,
       }).catch(() => {});
 
-      emitToUserRooms(io, conv.participants, "new_message", {
+      const senderForSelf = {
+        _id: userId,
+        name: `${senderUser?.firstName || ""} ${senderUser?.lastName || ""}`.trim() || "User",
+        avatar: senderUser?.avatar || "",
+      };
+      const resolvedSenderForRec = resolveProfileForViewer(senderUser, recipient, { respectPrivacy: true });
+      const senderForRec = {
+        _id: userId,
+        name: `${resolvedSenderForRec?.firstName || ""} ${resolvedSenderForRec?.lastName || ""}`.trim() || "User",
+        avatar: resolvedSenderForRec?.avatar || "",
+      };
+      emitToUserRooms(io, [userId], "new_message", {
         conversation_id: String(conversation_id),
         message: saved,
-        sender: {
-          _id: userId,
-          name: `${senderUser?.firstName || ""} ${senderUser?.lastName || ""}`.trim() || "User",
-          avatar: senderUser?.avatar || "",
-        },
+        sender: senderForSelf,
+      });
+      emitToUserRooms(io, [recipient], "new_message", {
+        conversation_id: String(conversation_id),
+        message: saved,
+        sender: senderForRec,
       });
       if (typeof callback === "function") callback({ status: "success", message: saved });
     } catch (err) {
@@ -302,11 +400,15 @@ module.exports = function registerFeatureHandlers(io, socket) {
         return;
       }
       const msg = conv.messages.id(message_id);
-      if (!msg || !msg.poll) {
+      if (!msg || msg.deleted || !msg.poll) {
         if (typeof callback === "function") callback({ status: "error", message: "Poll not found" });
         return;
       }
-      const idx = Number(option_index);
+      if (msg.poll.closed) {
+        if (typeof callback === "function") callback({ status: "error", message: "This poll is closed" });
+        return;
+      }
+      const idx = typeof option_index === "number" ? option_index : Number(String(option_index ?? "").trim());
       if (!Number.isInteger(idx) || idx < 0 || idx >= msg.poll.options.length) {
         if (typeof callback === "function") callback({ status: "error", message: "Invalid poll option" });
         return;
@@ -339,8 +441,13 @@ module.exports = function registerFeatureHandlers(io, socket) {
     try {
       const userId = getUserId();
       const { conversation_id, lat, lng, label = "Shared location" } = data || {};
-      const numLat = Number(lat);
-      const numLng = Number(lng);
+      const rawLat = data?.lat;
+      const rawLng = data?.lng;
+      const hasCoords =
+        rawLat !== null && rawLat !== undefined && String(rawLat).trim() !== "" &&
+        rawLng !== null && rawLng !== undefined && String(rawLng).trim() !== "";
+      const numLat = hasCoords ? Number(rawLat) : NaN;
+      const numLng = hasCoords ? Number(rawLng) : NaN;
       if (
         !isValidId(conversation_id) ||
         !Number.isFinite(numLat) ||
@@ -365,10 +472,21 @@ module.exports = function registerFeatureHandlers(io, socket) {
       }
 
       const [senderUser, recUser] = await Promise.all([
-        User.findById(userId).select("_id firstName lastName avatar").lean(),
+        User.findById(userId).select(`_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`).lean(),
         User.findById(recipient).select("status socket_id").lean(),
       ]);
       const cleanLabel = String(label || "Shared location").trim().slice(0, 120);
+      const locModRes = await enforceContentModeration({
+        userId,
+        surface: "location",
+        contentType: "text",
+        text: cleanLabel,
+        skipBurstCheck: true,
+      });
+      if (!locModRes.allowed) {
+        emitBlockedEvent(socket, { ...locModRes, conversation_id }, callback);
+        return;
+      }
       const timerMs = TIMER_MS_MAP[conv.disappearingTimer] || 0;
       const newMsg = {
         to: recipient,
@@ -385,7 +503,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
       );
       conv.messages.push(newMsg);
       await conv.save();
-      const saved = conv.messages[conv.messages.length - 1];
+      const saved = decryptMessageForClient(conv.messages[conv.messages.length - 1]);
 
       ChatMessage.create({
         conversationId: conv._id,
@@ -398,14 +516,26 @@ module.exports = function registerFeatureHandlers(io, socket) {
         status: newMsg.status,
       }).catch(() => {});
 
-      emitToUserRooms(io, conv.participants, "new_message", {
+      const senderForSelf = {
+        _id: userId,
+        name: `${senderUser?.firstName || ""} ${senderUser?.lastName || ""}`.trim() || "User",
+        avatar: senderUser?.avatar || "",
+      };
+      const resolvedSenderForRec = resolveProfileForViewer(senderUser, recipient, { respectPrivacy: true });
+      const senderForRec = {
+        _id: userId,
+        name: `${resolvedSenderForRec?.firstName || ""} ${resolvedSenderForRec?.lastName || ""}`.trim() || "User",
+        avatar: resolvedSenderForRec?.avatar || "",
+      };
+      emitToUserRooms(io, [userId], "new_message", {
         conversation_id: String(conversation_id),
         message: saved,
-        sender: {
-          _id: userId,
-          name: `${senderUser?.firstName || ""} ${senderUser?.lastName || ""}`.trim() || "User",
-          avatar: senderUser?.avatar || "",
-        },
+        sender: senderForSelf,
+      });
+      emitToUserRooms(io, [recipient], "new_message", {
+        conversation_id: String(conversation_id),
+        message: saved,
+        sender: senderForRec,
       });
       if (typeof callback === "function") callback({ status: "success", message: saved });
     } catch (err) {
@@ -426,7 +556,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
       const conv = await OneToOneMessage.findOneAndUpdate(
         { _id: conversation_id, participants: userId },
         { $set: { disappearingTimer: safeTimer } },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (!conv) return;
       emitToUserRooms(io, conv.participants, "conversation_retention_updated", {
@@ -513,6 +643,10 @@ module.exports = function registerFeatureHandlers(io, socket) {
           }
         : null;
 
+      const safePos = Number.isFinite(Number(positionSec))
+        ? Math.max(0, Math.min(86400, Number(positionSec)))
+        : 0;
+
       await OneToOneMessage.updateOne(
         { _id: conversation_id },
         {
@@ -527,7 +661,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
                   startedAt: new Date(),
                   startedBy: userId,
                   isPlaying: Boolean(isPlaying),
-                  positionSec: Math.max(0, Number(positionSec) || 0),
+                  positionSec: safePos,
                 }
               : { title: "", artist: "", previewUrl: "", coverUrl: "", synthId: "", isPlaying: false },
           },
@@ -537,7 +671,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
         conversation_id: String(conversation_id),
         track: safeTrack,
         isPlaying: Boolean(isPlaying),
-        positionSec: Math.max(0, Number(positionSec) || 0),
+        positionSec: safePos,
         startedBy: userId,
         timestamp: Date.now(),
       };
@@ -577,6 +711,8 @@ module.exports = function registerFeatureHandlers(io, socket) {
         mentions = [],
         poll = null,
         location = null,
+        moderationFrames = [],
+        temp_id = null,
       } = data || {};
       const group = await loadGroupIfMember(groupId, userId);
       if (!group) return;
@@ -593,14 +729,62 @@ module.exports = function registerFeatureHandlers(io, socket) {
         ? type
         : "Text";
 
+      const cleanText = String(text || "").slice(0, 4000);
+      const grpExtras = [];
+      if (poll?.question) grpExtras.push(String(poll.question));
+      if (Array.isArray(poll?.options)) {
+        poll.options.forEach((o) => grpExtras.push(String(typeof o === "string" ? o : o?.text || "")));
+      }
+      if (location?.label) grpExtras.push(String(location.label));
+      const grpModKind =
+        typeof file === "string" && file.startsWith("data:video/")
+          ? "video"
+          : typeof file === "string" && file.startsWith("data:image/")
+          ? "image"
+          : safeType === "Voice" || safeType === "Audio"
+          ? "audio"
+          : file
+          ? "document"
+          : "text";
+      const grpModRes = await enforceContentModeration({
+        userId,
+        surface: file ? "group_media" : "group_message",
+        contentType: grpModKind,
+        text: cleanText,
+        extraTexts: grpExtras,
+        media: file,
+        fileName: String(fileName || ""),
+        moderationFrames,
+      });
+      if (!grpModRes.allowed) {
+        emitBlockedEvent(socket, { ...grpModRes, temp_id, group_id: groupId }, callback);
+        return;
+      }
+
       let storedFile = "";
       if (file) {
         const stored = await storeMediaPayload(file, { folder: "trackon/groups" });
         storedFile = stored.url;
       }
-
-      const cleanText = String(text || "").slice(0, 4000);
       const timerMs = TIMER_MS_MAP[group.disappearingTimer] || 0;
+      let safeReplyTo = undefined;
+      if (replyTo && typeof replyTo === "object" && isValidId(replyTo.messageId)) {
+        const refMsg = await GroupMessage.findOne({ _id: replyTo.messageId, group: groupId, deleted: { $ne: true } })
+          .populate("sender", "firstName lastName")
+          .lean();
+        if (refMsg) {
+          safeReplyTo = {
+            messageId: refMsg._id,
+            text: decryptTextAtRest(refMsg.text || "").slice(0, 160),
+            senderName: `${refMsg.sender?.firstName || ""} ${refMsg.sender?.lastName || ""}`.trim().slice(0, 60) || "Member",
+          };
+        }
+      }
+
+      const grpSafeDur = Number.isFinite(Number(duration))
+        ? Math.max(0, Math.min(3600, Number(duration)))
+        : 0;
+
       const msg = await GroupMessage.create({
         group: groupId,
         sender: userId,
@@ -608,9 +792,9 @@ module.exports = function registerFeatureHandlers(io, socket) {
         text: cleanText,
         file: storedFile,
         fileName: String(fileName || "").slice(0, 200),
-        duration: Math.max(0, Number(duration) || 0),
-        replyTo: replyTo && typeof replyTo === "object" ? replyTo : undefined,
-        mentions: Array.isArray(mentions) ? mentions.filter(isValidId) : [],
+        duration: grpSafeDur,
+        replyTo: safeReplyTo,
+        mentions: Array.isArray(mentions) ? mentions.filter(isValidId).slice(0, 50) : [],
         poll:
           safeType === "Poll" && poll?.question && Array.isArray(poll.options)
             ? {
@@ -624,8 +808,14 @@ module.exports = function registerFeatureHandlers(io, socket) {
             : undefined,
         location:
           safeType === "Location" &&
-          Number.isFinite(Number(location?.lat)) &&
-          Number.isFinite(Number(location?.lng))
+          location?.lat !== null &&
+          location?.lat !== undefined &&
+          location?.lng !== null &&
+          location?.lng !== undefined &&
+          Number.isFinite(Number(location.lat)) &&
+          Number.isFinite(Number(location.lng)) &&
+          Math.abs(Number(location.lat)) <= 90 &&
+          Math.abs(Number(location.lng)) <= 180
             ? {
                 lat: Number(location.lat),
                 lng: Number(location.lng),
@@ -635,15 +825,62 @@ module.exports = function registerFeatureHandlers(io, socket) {
         readBy: [userId],
         expiresAt: timerMs > 0 ? new Date(Date.now() + timerMs) : null,
       });
-      await msg.populate("sender", "_id firstName lastName avatar");
+      await msg.populate("sender", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
 
-      group.lastMessage = `${msg.sender?.firstName || "User"}: ${cleanText || fileName || safeType}`.slice(0, 120);
+      // Never store plaintext message text in Group.lastMessage (preserves at-rest encryption)
+      const senderUsesPersonas = Boolean(msg.sender?.audienceProfilesEnabled);
+      group.lastMessage =
+        safeType === "Poll"
+          ? "📊 Poll"
+          : safeType === "Location"
+          ? "📍 Location"
+          : safeType === "Voice"
+          ? "🎤 Voice message"
+          : safeType === "Media"
+          ? "📷 Media"
+          : safeType === "Document"
+          ? "📄 Document"
+          : safeType === "Sticker"
+          ? "Sticker"
+          : "New message";
       group.lastMessageAt = new Date();
-      group.lastMessageSender = msg.sender?.firstName || "";
+      group.lastMessageSender = senderUsesPersonas ? "" : msg.sender?.firstName || "";
       await group.save();
 
-      io.to(`group_${groupId}`).emit("group_new_message", { groupId: String(groupId), message: msg });
-      if (typeof callback === "function") callback({ status: "success", message: msg });
+      const baseMsgObj = decryptMessageForClient(msg.toObject());
+      const safeCallbackSender = {
+        _id: msg.sender?._id || userId,
+        firstName: msg.sender?.firstName || "",
+        lastName: msg.sender?.lastName || "",
+        avatar: msg.sender?.avatar || "",
+      };
+      if (msg.sender?.audienceProfilesEnabled) {
+        const recipients = Array.from(new Set([...(group.members || []).map(String), String(group.createdBy)]));
+        emitEventWithAudienceProfile(
+          io,
+          msg.sender,
+          recipients,
+          "group_new_message",
+          (resolved) => ({
+            groupId: String(groupId),
+            message: {
+              ...baseMsgObj,
+              sender: {
+                _id: resolved._id,
+                firstName: resolved.firstName,
+                lastName: resolved.lastName,
+                avatar: resolved.avatar,
+              },
+            },
+          })
+        );
+      } else {
+        baseMsgObj.sender = safeCallbackSender;
+        io.to(`group_${groupId}`).emit("group_new_message", { groupId: String(groupId), message: baseMsgObj });
+      }
+      if (typeof callback === "function") {
+        callback({ status: "success", message: { ...baseMsgObj, sender: safeCallbackSender } });
+      }
     } catch (err) {
       console.error("group_send_message error:", err?.message || err);
       if (typeof callback === "function") callback({ status: "error", message: err?.message || "Failed to send" });
@@ -661,18 +898,60 @@ module.exports = function registerFeatureHandlers(io, socket) {
       const msg = await GroupMessage.findOne({ _id: messageId, group: groupId, sender: userId });
       if (!msg) return;
       if (Date.now() - new Date(msg.createdAt).getTime() > 15 * 60 * 1000) return;
+      const gEditModRes = await enforceContentModeration({
+        userId,
+        surface: "group_edit",
+        contentType: "text",
+        text: clean,
+        skipBurstCheck: true,
+      });
+      if (!gEditModRes.allowed) {
+        emitBlockedEvent(socket, { ...gEditModRes, group_id: groupId, message_id: messageId });
+        return;
+      }
       msg.text = clean;
       msg.edited = true;
       msg.editedAt = new Date();
       await msg.save();
-      await msg.populate("sender", "_id firstName lastName avatar");
-      io.to(`group_${groupId}`).emit("group_message_updated", { groupId: String(groupId), message: msg });
+      await msg.populate("sender", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
+      if (msg.sender?.audienceProfilesEnabled) {
+        const msgObj = decryptMessageForClient(msg.toObject());
+        emitEventWithAudienceProfile(
+          io,
+          msg.sender,
+          (group.members || []).map(String),
+          "group_message_updated",
+          (resolved) => ({
+            groupId: String(groupId),
+            message: {
+              ...msgObj,
+              sender: {
+                _id: resolved._id,
+                firstName: resolved.firstName,
+                lastName: resolved.lastName,
+                avatar: resolved.avatar,
+              },
+            },
+          })
+        );
+      } else {
+        const msgObj = decryptMessageForClient(msg.toObject());
+        if (msgObj.sender) {
+          msgObj.sender = {
+            _id: msgObj.sender._id,
+            firstName: msgObj.sender.firstName,
+            lastName: msgObj.sender.lastName,
+            avatar: msgObj.sender.avatar,
+          };
+        }
+        io.to(`group_${groupId}`).emit("group_message_updated", { groupId: String(groupId), message: msgObj });
+      }
     } catch (err) {
       console.error("group_edit_message error:", err?.message || err);
     }
   });
 
-  socket.on("group_delete_message", async (data) => {
+    socket.on("group_delete_message", async (data, callback) => {
     try {
       const userId = getUserId();
       const { groupId, messageId, forEveryone = false } = data || {};
@@ -684,11 +963,27 @@ module.exports = function registerFeatureHandlers(io, socket) {
       const isAdmin =
         String(group.createdBy) === userId ||
         (group.admins || []).some((a) => String(a) === userId);
-      if (forEveryone && (String(msg.sender) === userId || isAdmin)) {
+      if (forEveryone) {
+        if (String(msg.sender) !== userId && !isAdmin) {
+          if (typeof callback === "function") {
+            callback({ status: "error", message: "Only the sender or an admin can delete for everyone." });
+          }
+          return;
+        }
         msg.deleted = true;
         msg.text = "This message was deleted";
+        msg.textHash = "";
         msg.file = "";
+        msg.fileName = "";
+        msg.transcript = "";
+        msg.reactions = [];
+        msg.mentions = [];
+        msg.pinned = false;
         await msg.save();
+        await Group.updateOne(
+          { _id: groupId },
+          { $pull: { pinnedMessages: msg._id } }
+        ).catch(() => {});
         io.to(`group_${groupId}`).emit("group_message_deleted", {
           groupId: String(groupId),
           messageId: String(messageId),
@@ -706,11 +1001,13 @@ module.exports = function registerFeatureHandlers(io, socket) {
           forEveryone: false,
         });
       }
+      if (typeof callback === "function") callback({ status: "success" });
     } catch (err) {
       console.error("group_delete_message error:", err?.message || err);
     }
   });
 
+  // Compact delta broadcasts for reactions & pins (never re-broadcast 8MB inline media!)
   socket.on("group_react_message", async (data) => {
     try {
       const userId = getUserId();
@@ -718,9 +1015,9 @@ module.exports = function registerFeatureHandlers(io, socket) {
       if (!isValidId(messageId)) return;
       const group = await loadGroupIfMember(groupId, userId);
       if (!group) return;
-      const msg = await GroupMessage.findOne({ _id: messageId, group: groupId });
+      const msg = await GroupMessage.findOne({ _id: messageId, group: groupId, deleted: { $ne: true } }).select("reactions");
       if (!msg) return;
-      const safeEmoji = String(emoji || "").slice(0, 8);
+      const safeEmoji = Array.from(String(emoji || "")).slice(0, 4).join("");
       const idx = (msg.reactions || []).findIndex((r) => String(r.user) === userId);
       if (idx >= 0) {
         if (!safeEmoji || msg.reactions[idx].emoji === safeEmoji) msg.reactions.splice(idx, 1);
@@ -728,45 +1025,90 @@ module.exports = function registerFeatureHandlers(io, socket) {
       } else if (safeEmoji) {
         msg.reactions.push({ user: userId, emoji: safeEmoji });
       }
-      await msg.save();
-      await msg.populate("sender", "_id firstName lastName avatar");
-      io.to(`group_${groupId}`).emit("group_message_updated", { groupId: String(groupId), message: msg });
+      await msg.save({ validateModifiedOnly: true });
+      io.to(`group_${groupId}`).emit("group_message_updated", {
+        groupId: String(groupId),
+        message: { _id: String(msg._id), reactions: msg.reactions },
+      });
     } catch (err) {
       console.error("group_react_message error:", err?.message || err);
     }
   });
 
-  socket.on("group_pin_message", async (data) => {
+  socket.on("group_pin_message", async (data, callback) => {
     try {
       const userId = getUserId();
       const { groupId, messageId } = data || {};
       if (!isValidId(messageId)) return;
       const group = await loadGroupIfMember(groupId, userId);
       if (!group) return;
-      const msg = await GroupMessage.findOne({ _id: messageId, group: groupId });
+      const isAdmin =
+        String(group.createdBy) === userId ||
+        (group.admins || []).some((a) => String(a) === userId);
+      if (group.onlyAdminsCanMessage && !isAdmin) {
+        if (typeof callback === "function") callback({ status: "error", message: "Only admins can pin messages" });
+        return;
+      }
+      const msg = await GroupMessage.findOne({ _id: messageId, group: groupId, deleted: { $ne: true } }).select("pinned");
       if (!msg) return;
       msg.pinned = !msg.pinned;
-      await msg.save();
-      await msg.populate("sender", "_id firstName lastName avatar");
-      io.to(`group_${groupId}`).emit("group_message_updated", { groupId: String(groupId), message: msg });
+      await msg.save({ validateModifiedOnly: true });
+      await Group.updateOne(
+        { _id: groupId },
+        msg.pinned
+          ? { $addToSet: { pinnedMessages: msg._id } }
+          : { $pull: { pinnedMessages: msg._id } }
+      ).catch(() => {});
+      io.to(`group_${groupId}`).emit("group_message_updated", {
+        groupId: String(groupId),
+        message: { _id: String(msg._id), pinned: msg.pinned },
+      });
+      if (typeof callback === "function") callback({ status: "success", pinned: msg.pinned });
     } catch (err) {
       console.error("group_pin_message error:", err?.message || err);
     }
   });
 
-  // 11. Group Call Room Signaling (membership required)
+  // Group View-Once Opened handler
+  socket.on("group_mark_view_once_opened", async (data) => {
+    try {
+      const userId = getUserId();
+      const { groupId, messageId } = data || {};
+      if (!isValidId(groupId) || !isValidId(messageId)) return;
+      const group = await loadGroupIfMember(groupId, userId);
+      if (!group) return;
+      const msg = await GroupMessage.findOne({ _id: messageId, group: groupId, viewOnce: true });
+      if (!msg) return;
+      await GroupMessage.updateOne(
+        { _id: messageId },
+        { $addToSet: { viewedBy: userId } }
+      );
+      io.to(`group_${groupId}`).emit("group_view_once_opened", {
+        groupId: String(groupId),
+        messageId: String(messageId),
+        openedBy: userId,
+      });
+    } catch (err) {
+      console.error("group_mark_view_once_opened error:", err?.message || err);
+    }
+  });
+
+  // 11. Group Call Room Signaling (membership required + DB-verified starterName)
   socket.on("group_call_start", async (data) => {
     try {
       const userId = getUserId();
       const group = await loadGroupIfMember(data?.groupId, userId);
       if (!group) return;
-      io.to(`group_${data.groupId}`).emit("group_call_incoming", {
+      const starter = await User.findById(userId).select("firstName lastName").lean();
+      const starterName = `${starter?.firstName || ""} ${starter?.lastName || ""}`.trim() || "Member";
+      const memberIds = Array.from(new Set([...(group.members || []).map(String), String(group.createdBy)]));
+      emitToUserRooms(io, memberIds, "group_call_incoming", {
         groupId: String(data.groupId),
         groupName: group.name || "Group Call",
         callType: data.callType === "video" ? "video" : "audio",
         roomId: `grp_${data.groupId}`,
         startedBy: userId,
-        starterName: String(data.starterName || "Member").slice(0, 60),
+        starterName,
       });
     } catch {}
   });

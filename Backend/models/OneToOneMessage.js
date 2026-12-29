@@ -53,6 +53,18 @@ const oneToOneMessageSchema = new mongoose.Schema({
       text: {
         type: String,
       },
+      textHash: {
+        type: String,
+        default: "",
+      },
+      hashAlgorithm: {
+        type: String,
+        default: "",
+      },
+      atRestEncrypted: {
+        type: Boolean,
+        default: false,
+      },
       file: {
         type: String,
       },
@@ -198,12 +210,21 @@ const oneToOneMessageSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 oneToOneMessageSchema.index({ participants: 1 });
-// Avoid invalid parallel-array compound index on messages.to + messages.status
 oneToOneMessageSchema.index({ _id: 1, "messages.created_at": -1 });
-oneToOneMessageSchema.index({ _id: 1, "messages._id": 1 });
 oneToOneMessageSchema.index({ "messages._id": 1 });
+oneToOneMessageSchema.index({ "messages.to": 1, "messages.status": 1 });
 oneToOneMessageSchema.index({ "messages.expiresAt": 1 }, { sparse: true });
-oneToOneMessageSchema.index({ participants: 1, "messages.created_at": -1 });
+
+const { attachModerationDbGuard } = require("../utils/moderationService");
+attachModerationDbGuard(oneToOneMessageSchema, {
+  subdocArrayField: "messages",
+  surface: "db_guard",
+});
+const { attachMessageCryptoHooks } = require("../utils/messageCrypto");
+attachMessageCryptoHooks(oneToOneMessageSchema, {
+  fields: ["text", "reply"],
+  subdocArrayField: "messages",
+});
 
 const OneToOneMessage = mongoose.model(
   "OneToOneMessage",

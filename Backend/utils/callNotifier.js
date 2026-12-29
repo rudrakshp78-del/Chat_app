@@ -4,9 +4,15 @@ const OneToOneMessage = require("../models/OneToOneMessage");
 const AudioCall = require("../models/audioCall");
 const VideoCall = require("../models/videoCall");
 const { recordCallHistoryToChat } = require("./callHistory");
+const {
+  AUDIENCE_USER_SELECT,
+  resolveProfileForViewer,
+} = require("./audienceProfile");
 
 // Track recently notified call roomIDs to deduplicate FCM push + server ring timeouts
 const notifiedCalls = new Map();
+
+const MAX_NOTIFIED_CALLS = 2000;
 
 function pruneNotifiedCalls() {
   const cutoff = Date.now() - 120 * 1000;
@@ -14,6 +20,10 @@ function pruneNotifiedCalls() {
     if (entry.createdAt < cutoff) {
       notifiedCalls.delete(key);
     }
+  }
+  while (notifiedCalls.size > MAX_NOTIFIED_CALLS) {
+    const oldestKey = notifiedCalls.keys().next().value;
+    notifiedCalls.delete(oldestKey);
   }
 }
 
@@ -92,7 +102,7 @@ async function resolveCallRecipient(fromIdStr, toCandidate, callDoc = null) {
 
   if (targetTo && mongoose.Types.ObjectId.isValid(targetTo)) {
     toUser = await User.findById(targetTo)
-      .select("_id firstName lastName avatar socket_id status blocked_users")
+      .select(`_id firstName lastName avatar socket_id status blocked_users privacy friends ${AUDIENCE_USER_SELECT}`)
       .lean();
 
     if (!toUser) {
@@ -109,7 +119,7 @@ async function resolveCallRecipient(fromIdStr, toCandidate, callDoc = null) {
         if (otherParticipant) {
           targetTo = otherParticipant.toString();
           toUser = await User.findById(targetTo)
-            .select("_id firstName lastName avatar socket_id status blocked_users")
+            .select(`_id firstName lastName avatar socket_id status blocked_users privacy friends ${AUDIENCE_USER_SELECT}`)
             .lean();
         }
       }
@@ -123,7 +133,7 @@ async function resolveCallRecipient(fromIdStr, toCandidate, callDoc = null) {
     if (otherParticipant) {
       targetTo = otherParticipant.toString();
       toUser = await User.findById(targetTo)
-        .select("_id firstName lastName avatar socket_id status blocked_users")
+        .select(`_id firstName lastName avatar socket_id status blocked_users privacy friends ${AUDIENCE_USER_SELECT}`)
         .lean();
     }
   }
@@ -173,7 +183,7 @@ async function dispatchIncomingCallNotification({
     return { delivered: false };
   }
 
-  const safeFromUser = pickSafeUser(fromUser);
+  const safeFromUser = pickSafeUser(resolveProfileForViewer(fromUser, toIdStr, { respectPrivacy: true }));
   const safeToUser = pickSafeUser(toUser);
   const callerName =
     `${safeFromUser?.firstName || ""} ${safeFromUser?.lastName || ""}`.trim() ||
@@ -187,6 +197,11 @@ async function dispatchIncomingCallNotification({
   const missedEventName = isVideo ? "video_call_missed" : "audio_call_missed";
   const CallModel = isVideo ? VideoCall : AudioCall;
 
+  const callerAvatar =
+    safeFromUser?.avatar && safeFromUser.avatar.length <= 250000
+      ? safeFromUser.avatar
+      : sanitizeAvatarForPush(safeFromUser?.avatar);
+
   const payload = {
     call_id: roomIdStr,
     roomID: roomIdStr,
@@ -196,7 +211,7 @@ async function dispatchIncomingCallNotification({
     from_user: safeFromUser,
     to_user: safeToUser,
     caller_name: callerName,
-    caller_avatar: safeFromUser?.avatar || "",
+    caller_avatar: callerAvatar,
     caller_id: fromIdStr,
     call_type: isVideo ? "video" : "audio",
   };
@@ -235,7 +250,7 @@ async function dispatchIncomingCallNotification({
                   endedAt: Date.now(),
                 },
               },
-              { new: true }
+              { returnDocument: "after" }
             ).lean().catch(() => null);
 
             if (updatedMissed) {
@@ -301,20 +316,25 @@ async function deliverPendingIncomingCalls(socket, uidStr) {
     if (!callDoc || !callDoc.from) return;
     const [fromUser, toUser] = await Promise.all([
       User.findById(callDoc.from)
-        .select("_id firstName lastName avatar status")
+        .select(`_id firstName lastName avatar status privacy friends blocked_users ${AUDIENCE_USER_SELECT}`)
         .lean(),
       User.findById(uidStr)
-        .select("_id firstName lastName avatar status")
+        .select("_id firstName lastName avatar status blocked_users")
         .lean(),
     ]);
-    if (!fromUser) return;
+    if (!fromUser || !toUser) return;
+    if (hasBlockBetweenUsers(fromUser, toUser)) return;
 
-    const safeFromUser = pickSafeUser(fromUser);
+    const safeFromUser = pickSafeUser(resolveProfileForViewer(fromUser, uidStr, { respectPrivacy: true }));
     const safeToUser = pickSafeUser(toUser);
     const callerName =
       `${safeFromUser?.firstName || ""} ${safeFromUser?.lastName || ""}`.trim() ||
       "Trackon";
     const roomIdStr = callDoc._id.toString();
+    const callerAvatar =
+      safeFromUser?.avatar && safeFromUser.avatar.length <= 250000
+        ? safeFromUser.avatar
+        : sanitizeAvatarForPush(safeFromUser?.avatar);
 
     socket.emit(
       callType === "video" ? "video_call_notification" : "audio_call_notification",
@@ -327,7 +347,7 @@ async function deliverPendingIncomingCalls(socket, uidStr) {
         from_user: safeFromUser,
         to_user: safeToUser,
         caller_name: callerName,
-        caller_avatar: safeFromUser?.avatar || "",
+        caller_avatar: callerAvatar,
         caller_id: fromUser._id.toString(),
         call_type: callType,
       }

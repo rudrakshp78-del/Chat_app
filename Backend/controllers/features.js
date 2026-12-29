@@ -18,7 +18,23 @@ const VideoCall = require("../models/videoCall");
 const FriendRequest = require("../models/friendRequest");
 const catchAsync = require("../utils/catchAsync");
 const { getStorageStatus, storeMediaPayload } = require("../utils/mediaStorage");
-const { isSafeHttpUrl } = require("../utils/authTokens");
+const { isSafeHttpUrl, signAuthToken } = require("../utils/authTokens");
+const { computeCallDurationSeconds } = require("../utils/callHistory");
+const PairingSession = require("../models/pairingSession");
+const MessageReport = require("../models/messageReport");
+const ModerationIncident = require("../models/moderationIncident");
+const {
+  AUDIENCE_USER_SELECT,
+  resolveProfileForViewer,
+  resolveMinimalUserForViewer,
+  emitEventWithAudienceProfile,
+} = require("../utils/audienceProfile");
+const { buildDiscoverableUserQuery } = require("../utils/userDiscoveryFilter");
+const {
+  enforceContentModeration,
+  getModerationCapabilities,
+} = require("../utils/moderationService");
+const { decryptMessageForClient, decryptTextAtRest } = require("../utils/messageCrypto");
 
 const TIMER_MS_MAP = {
   Off: 0,
@@ -47,19 +63,82 @@ const ensureMember = (group, userId) => {
   return (group.members || []).some((m) => String(m?._id || m) === uid);
 };
 
-const issueFreshToken = (userId, tokenVersion = 0, sessionId = null) => {
-  const payload = { userId, tv: Number(tokenVersion) || 0 };
-  if (sessionId) payload.sid = sessionId;
-  return jwt.sign(payload, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || "90d",
-  });
-};
+const issueFreshToken = (userId, tokenVersion = 0, sessionId = null) =>
+  signAuthToken(userId, tokenVersion, sessionId);
+
+const MAX_PIN_ATTEMPTS = 5;
+const PIN_LOCK_MS = 15 * 60 * 1000;
+
+async function verifyUserPinWithLockout(userId, rawPin) {
+  const pin = String(rawPin || "").trim();
+  if (!/^\d{6}$/.test(pin)) {
+    return { ok: false, status: 400, message: "PIN must be exactly 6 digits." };
+  }
+  const user = await User.findById(userId).select(
+    "+security.twoStepPinHash +security.pinFailedAttempts +security.pinLockUntil security.twoStepEnabled"
+  );
+  if (!user?.security?.twoStepEnabled || !user?.security?.twoStepPinHash) {
+    return { ok: true, twoStepEnabled: false };
+  }
+  if (user.security.pinLockUntil && new Date(user.security.pinLockUntil).getTime() > Date.now()) {
+    return {
+      ok: false,
+      status: 429,
+      message: "Too many incorrect PIN attempts. Please try again in 15 minutes.",
+    };
+  }
+  const ok = await bcrypt.compare(pin, user.security.twoStepPinHash);
+  if (!ok) {
+    const nextFails = (Number(user.security.pinFailedAttempts) || 0) + 1;
+    const lockUntil = nextFails >= MAX_PIN_ATTEMPTS ? new Date(Date.now() + PIN_LOCK_MS) : null;
+    await User.updateOne(
+      { _id: userId },
+      {
+        $set: {
+          "security.pinFailedAttempts": nextFails >= MAX_PIN_ATTEMPTS ? 0 : nextFails,
+          "security.pinLockUntil": lockUntil,
+        },
+      }
+    );
+    return {
+      ok: false,
+      status: lockUntil ? 429 : 400,
+      message: lockUntil
+        ? "Too many incorrect PIN attempts. PIN verification locked for 15 minutes."
+        : `Incorrect 6-digit PIN (${Math.max(0, MAX_PIN_ATTEMPTS - nextFails)} attempt(s) remaining).`,
+    };
+  }
+  if (user.security.pinFailedAttempts || user.security.pinLockUntil) {
+    await User.updateOne(
+      { _id: userId },
+      { $set: { "security.pinFailedAttempts": 0, "security.pinLockUntil": null } }
+    );
+  }
+  return { ok: true, twoStepEnabled: true };
+}
 
 // ==========================================
 // STORAGE STATUS
 // ==========================================
 exports.getStorageStatus = catchAsync(async (req, res) => {
   res.status(200).json({ status: "success", data: getStorageStatus() });
+});
+
+exports.getModerationStatus = catchAsync(async (req, res) => {
+  const user = await User.findById(req.user._id)
+    .select("moderationStrikes moderationRestrictedUntil moderationBanned")
+    .lean();
+  res.status(200).json({
+    status: "success",
+    data: {
+      ...getModerationCapabilities(),
+      accountStatus: {
+        strikes: Number(user?.moderationStrikes || 0),
+        restrictedUntil: user?.moderationRestrictedUntil || null,
+        banned: Boolean(user?.moderationBanned),
+      },
+    },
+  });
 });
 
 // ==========================================
@@ -96,7 +175,7 @@ exports.updatePrivacy = catchAsync(async (req, res) => {
   const user = await User.findByIdAndUpdate(
     req.user._id,
     { $set: update },
-    { new: true }
+    { returnDocument: "after" }
   ).select("privacy blocked_users statusPrivacy");
 
   res.status(200).json({
@@ -137,7 +216,7 @@ exports.updateSecurity = catchAsync(async (req, res) => {
   const user = await User.findByIdAndUpdate(
     req.user._id,
     { $set: update },
-    { new: true }
+    { returnDocument: "after" }
   ).select("security");
   res.status(200).json({
     status: "success",
@@ -158,10 +237,9 @@ exports.setTwoStepPin = catchAsync(async (req, res) => {
     "+security.twoStepPinHash security.twoStepEnabled"
   );
   if (user?.security?.twoStepEnabled && user?.security?.twoStepPinHash) {
-    const currentPin = String(req.body.currentPin || "").trim();
-    const ok = await bcrypt.compare(currentPin, user.security.twoStepPinHash);
-    if (!ok) {
-      return res.status(400).json({ status: "error", message: "Current 6-digit PIN is required to change your PIN." });
+    const check = await verifyUserPinWithLockout(req.user._id, req.body.currentPin);
+    if (!check.ok) {
+      return res.status(check.status).json({ status: "error", message: check.message });
     }
   }
   const hash = await bcrypt.hash(pin, 12);
@@ -169,6 +247,8 @@ exports.setTwoStepPin = catchAsync(async (req, res) => {
     $set: {
       "security.twoStepEnabled": true,
       "security.twoStepPinHash": hash,
+      "security.pinFailedAttempts": 0,
+      "security.pinLockUntil": null,
     },
   });
   res.status(200).json({
@@ -179,26 +259,30 @@ exports.setTwoStepPin = catchAsync(async (req, res) => {
 });
 
 exports.verifyTwoStepPin = catchAsync(async (req, res) => {
-  const pin = String(req.body.pin || "").trim();
-  const user = await User.findById(req.user._id).select("+security.twoStepPinHash security.twoStepEnabled");
-  if (!user?.security?.twoStepEnabled || !user?.security?.twoStepPinHash) {
-    return res.status(200).json({ status: "success", verified: true, twoStepEnabled: false });
+  const check = await verifyUserPinWithLockout(req.user._id, req.body.pin);
+  if (!check.ok) {
+    return res.status(check.status).json({ status: "error", verified: false, message: check.message });
   }
-  const ok = await bcrypt.compare(pin, user.security.twoStepPinHash);
-  if (!ok) {
-    return res.status(400).json({ status: "error", verified: false, message: "Incorrect 6-digit PIN" });
-  }
-  res.status(200).json({ status: "success", verified: true });
+  res.status(200).json({ status: "success", verified: true, twoStepEnabled: check.twoStepEnabled });
 });
 
 exports.disableTwoStepPin = catchAsync(async (req, res) => {
   const user = await User.findById(req.user._id).select("+security.twoStepPinHash +password security.twoStepEnabled");
   if (user?.security?.twoStepEnabled && user?.security?.twoStepPinHash) {
     const currentPin = String(req.body?.currentPin || "").trim();
-    const password = String(req.body?.password || "");
-    const pinOk = currentPin ? await bcrypt.compare(currentPin, user.security.twoStepPinHash) : false;
-    const pwdOk = password && user.password ? await bcrypt.compare(password, user.password) : false;
-    if (!pinOk && !pwdOk) {
+    const password = typeof req.body?.password === "string" ? req.body.password.slice(0, 200) : "";
+    let verified = false;
+    if (currentPin) {
+      const pinCheck = await verifyUserPinWithLockout(req.user._id, currentPin);
+      if (pinCheck.status === 429 && !password) {
+        return res.status(429).json({ status: "error", message: pinCheck.message });
+      }
+      verified = pinCheck.ok;
+    }
+    if (!verified && password && user.password) {
+      verified = await bcrypt.compare(password, user.password);
+    }
+    if (!verified) {
       return res.status(400).json({
         status: "error",
         message: "Provide your current PIN or account password to disable Two-Step Verification.",
@@ -209,6 +293,8 @@ exports.disableTwoStepPin = catchAsync(async (req, res) => {
     $set: {
       "security.twoStepEnabled": false,
       "security.twoStepPinHash": "",
+      "security.pinFailedAttempts": 0,
+      "security.pinLockUntil": null,
     },
   });
   res.status(200).json({
@@ -227,10 +313,15 @@ exports.revokeOtherSessions = catchAsync(async (req, res) => {
 
   user.security = user.security || {};
   user.security.tokenVersion = nextTv;
+  const safeDeviceName =
+    typeof req.body?.deviceName === "string"
+      ? req.body.deviceName.replace(/[<>]/g, "").trim().slice(0, 64) || "Current Device"
+      : "Current Device";
+
   user.activeSessions = [
     {
       sessionId: newSessionId,
-      deviceName: req.body?.deviceName || "Current Device",
+      deviceName: safeDeviceName,
       userAgent: ua.slice(0, 200),
       ipAddress: ip,
       createdAt: new Date(),
@@ -339,7 +430,7 @@ function validateEcPublicJwk(raw) {
     x: parsed.x,
     y: parsed.y,
   });
-  return { ok: true, publicKey: raw, canonical, fingerprint: computeKeyFingerprint(raw) };
+  return { ok: true, publicKey: canonical, canonical, fingerprint: computeKeyFingerprint(canonical) };
 }
 
 async function isAuthorizedForPublicKey(requesterUser, targetUser) {
@@ -374,10 +465,20 @@ async function emitE2EEKeyUpdated(req, ownerUser, payload) {
     OneToOneMessage.find({ participants: ownerUser._id }).select("participants").lean(),
     Group.find({ members: ownerUser._id }).select("members").lean(),
   ]);
+  const blockedSet = new Set((ownerUser.blocked_users || []).map((b) => String(b)));
   const recipients = new Set([ownerId]);
-  (ownerUser.friends || []).forEach((f) => recipients.add(String(f)));
-  convs.forEach((c) => (c.participants || []).forEach((p) => recipients.add(String(p))));
-  groups.forEach((g) => (g.members || []).forEach((m) => recipients.add(String(m))));
+  (ownerUser.friends || []).forEach((f) => {
+    const id = String(f);
+    if (!blockedSet.has(id)) recipients.add(id);
+  });
+  convs.forEach((c) => (c.participants || []).forEach((p) => {
+    const id = String(p);
+    if (!blockedSet.has(id)) recipients.add(id);
+  }));
+  groups.forEach((g) => (g.members || []).forEach((m) => {
+    const id = String(m);
+    if (!blockedSet.has(id)) recipients.add(id);
+  }));
 
   let chain = null;
   recipients.forEach((rid) => {
@@ -395,7 +496,7 @@ exports.publishPublicKey = catchAsync(async (req, res) => {
   const cleanDeviceId = String(deviceId || "default").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || "default";
   const cleanDeviceName = String(deviceName || "Device").trim().slice(0, 64) || "Device";
 
-  const user = await User.findById(req.user._id).select("publicKey publicKeyUpdatedAt e2eeDevices friends");
+  const user = await User.findById(req.user._id).select("publicKey publicKeyUpdatedAt e2eeDevices friends blocked_users");
   if (!user) return res.status(404).json({ status: "error", message: "User not found" });
 
   user.e2eeDevices = Array.isArray(user.e2eeDevices) ? user.e2eeDevices : [];
@@ -513,7 +614,7 @@ exports.revokeE2EEDevice = catchAsync(async (req, res) => {
   if (!cleanDeviceId) {
     return res.status(400).json({ status: "error", message: "deviceId is required" });
   }
-  const user = await User.findById(req.user._id).select("publicKey publicKeyUpdatedAt e2eeDevices friends");
+  const user = await User.findById(req.user._id).select("publicKey publicKeyUpdatedAt e2eeDevices friends blocked_users");
   if (!user) return res.status(404).json({ status: "error", message: "User not found" });
 
   const target = (user.e2eeDevices || []).find((d) => d.deviceId === cleanDeviceId && !d.revoked);
@@ -549,79 +650,198 @@ exports.revokeE2EEDevice = catchAsync(async (req, res) => {
 // ==========================================
 exports.exportAccountData = catchAsync(async (req, res) => {
   const uid = req.user._id;
-  const [user, conversations, groups, groupMsgs, statuses, audioCalls, videoCalls, notes] =
+  const [user, conversations, groups, groupMsgs, statuses, audioCalls, videoCalls, notes, friendRequests, scheduledMessages, stickers, callLinks, reports] =
     await Promise.all([
-      User.findById(uid).select("firstName lastName email about links avatar status lastSeen privacy statusPrivacy createdAt friends blocked_users linkedDevices"),
-      OneToOneMessage.find({ participants: uid }).select("participants messages.from messages.to messages.type messages.text messages.created_at messages.fileName messages.deleted").lean(),
-      Group.find({ members: uid }).select("name description members admins createdAt").lean(),
-      GroupMessage.find({ sender: uid }).select("group type text fileName createdAt").limit(1000).lean(),
+      User.findById(uid).select("firstName lastName email phone signupChannel provider about links avatar status lastSeen privacy statusPrivacy audienceProfiles audienceProfilesEnabled archivedChats pinnedChats mutedChats createdAt friends blocked_users linkedDevices"),
+      OneToOneMessage.find({ participants: uid }).select("participants messages.from messages.to messages.type messages.text messages.created_at messages.fileName messages.deleted messages.deleted_for").lean(),
+      Group.find({ $or: [{ members: uid }, { createdBy: uid }] }).select("name description members admins createdAt").lean(),
+      GroupMessage.find({ sender: uid, deletedFor: { $ne: uid } }).select("group type text fileName createdAt").limit(2000).lean(),
       Status.find({ author: uid }).select("type content createdAt isHighlight highlightTitle viewers").lean(),
-      AudioCall.find({ $or: [{ from: uid }, { to: uid }] }).select("from to verdict duration startedAt endedAt").lean(),
-      VideoCall.find({ $or: [{ from: uid }, { to: uid }] }).select("from to verdict duration startedAt endedAt").lean(),
+      AudioCall.find({ $or: [{ from: uid }, { to: uid }] }).select("from to verdict startedAt acceptedAt endedAt").lean(),
+      VideoCall.find({ $or: [{ from: uid }, { to: uid }] }).select("from to verdict startedAt acceptedAt endedAt").lean(),
       MoodNote.find({ author: uid }).select("text emoji createdAt expiresAt").lean(),
+      FriendRequest.find({ $or: [{ sender: uid }, { recipient: uid }] }).select("sender recipient createdAt").lean(),
+      ScheduledMessage.find({ owner: uid }).select("scope text type sendAt status createdAt").lean(),
+      CustomSticker.find({ owner: uid }).select("name pack createdAt").lean(),
+      CallLink.find({ creator: uid }).select("code title callType createdAt").lean(),
+      MessageReport.find({ reporter: uid }).select("reason status createdAt").lean(),
     ]);
 
+  const uidStr = String(uid);
   const report = {
     title: "Track-Chat Account Data Export",
     exportedAt: new Date().toISOString(),
     account: user,
     summary: {
       directConversations: conversations.length,
-      totalDirectMessages: conversations.reduce((s, c) => s + (c.messages?.length || 0), 0),
+      totalDirectMessages: conversations.reduce(
+        (s, c) =>
+          s +
+          (c.messages || []).filter(
+            (m) => !(m.deleted_for || []).some((id) => String(id) === uidStr)
+          ).length,
+        0
+      ),
       groups: groups.length,
       groupMessagesSent: groupMsgs.length,
       statuses: statuses.length,
       audioCalls: audioCalls.length,
       videoCalls: videoCalls.length,
       moodNotes: notes.length,
+      friendRequests: friendRequests.length,
+      scheduledMessages: scheduledMessages.length,
+      stickers: stickers.length,
+      callLinks: callLinks.length,
     },
-    conversations,
+    conversations: conversations.map((c) => ({
+      ...c,
+      messages: Array.isArray(c.messages)
+        ? c.messages
+            .filter((m) => !(m.deleted_for || []).some((id) => String(id) === uidStr))
+            .map(decryptMessageForClient)
+        : [],
+    })),
     groups,
-    groupMessagesSent: groupMsgs,
+    groupMessagesSent: groupMsgs.map(decryptMessageForClient),
     statuses,
-    audioCalls,
-    videoCalls,
+    audioCalls: audioCalls.map((c) => ({ ...c, duration: computeCallDurationSeconds(c) })),
+    videoCalls: videoCalls.map((c) => ({ ...c, duration: computeCallDurationSeconds(c) })),
     moodNotes: notes,
+    friendRequests,
+    scheduledMessages: scheduledMessages.map(decryptMessageForClient),
+    stickers,
+    callLinks,
+    reportsSubmitted: reports,
   };
 
   res.status(200).json({ status: "success", data: report });
 });
 
 exports.deleteAccount = catchAsync(async (req, res) => {
-  const { confirmation, password } = req.body || {};
+  const { confirmation, password, idToken } = req.body || {};
   if (confirmation !== "DELETE") {
     return res.status(400).json({
       status: "error",
       message: 'Please type "DELETE" to permanently delete your account.',
     });
   }
-  const user = await User.findById(req.user._id).select("+password provider");
+  const user = await User.findById(req.user._id).select("+password provider email");
   if (!user) {
     return res.status(404).json({ status: "error", message: "Account not found" });
   }
   if (user.provider === "local" && user.password) {
-    if (!password || !(await user.correctPassword(password, user.password))) {
+    if (!password || typeof password !== "string" || !(await user.correctPassword(password, user.password))) {
       return res.status(400).json({ status: "error", message: "Valid account password is required to delete your account." });
     }
+  } else if (user.provider === "Google" && idToken && typeof idToken === "string") {
+    const expectedClientId = (process.env.GOOGLE_CLIENT_ID || "").trim();
+    if (!expectedClientId) {
+      return res.status(503).json({ status: "error", message: "Google verification unavailable." });
+    }
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 8000);
+    let resp;
+    try {
+      resp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, { signal: ctrl.signal });
+    } finally {
+      clearTimeout(t);
+    }
+    const info = resp.ok ? await resp.json() : null;
+    if (!info || info.aud !== expectedClientId || String(info.email || "").toLowerCase() !== String(user.email || "").toLowerCase()) {
+      return res.status(401).json({ status: "error", message: "Google re-authentication failed." });
+    }
+  } else if (user.provider !== "local" && process.env.GOOGLE_CLIENT_ID && req.body.requireReauth === true) {
+    return res.status(400).json({ status: "error", message: "Fresh Google sign-in token required to delete this account." });
   }
 
   const uid = user._id;
+  const userGroupMsgIds = await GroupMessage.find({ sender: uid }).select("_id").lean();
+  const deletedGroupMsgIds = userGroupMsgIds.map((m) => m._id);
+
+  // Reassign ownership or delete single-member groups created by this user
+  const ownedGroups = await Group.find({ createdBy: uid }).select("_id members admins").lean();
+  const ownedGroupOps = ownedGroups.map((g) => {
+    const remainingMembers = (g.members || []).filter((m) => String(m) !== String(uid));
+    if (remainingMembers.length === 0) {
+      return Promise.all([
+        GroupMessage.deleteMany({ group: g._id }),
+        Group.findByIdAndDelete(g._id),
+      ]);
+    }
+    const nextOwner = (g.admins || []).find((a) => String(a) !== String(uid)) || remainingMembers[0];
+    return Group.updateOne(
+      { _id: g._id },
+      {
+        $set: { createdBy: nextOwner },
+        $pull: { members: uid, admins: uid },
+        $addToSet: { admins: nextOwner },
+      }
+    );
+  });
+
   await Promise.all([
     Status.deleteMany({ author: uid }),
+    Status.updateMany({}, { $pull: { viewers: { user: uid }, reactions: { user: uid } } }),
     MoodNote.deleteMany({ author: uid }),
     ScheduledMessage.deleteMany({ owner: uid }),
     CustomSticker.deleteMany({ owner: uid }),
+    PairingSession.deleteMany({ $or: [{ user: uid }, { verifiedBy: uid }] }),
+    MessageReport.deleteMany({ $or: [{ reporter: uid }, { reportedUser: uid }] }),
+    ModerationIncident.deleteMany({ user: uid }),
     ChatMessage.deleteMany({ $or: [{ from: uid }, { to: uid }] }),
     GroupMessage.deleteMany({ sender: uid }),
+    GroupMessage.updateMany(
+      {},
+      {
+        $pull: {
+          readBy: uid,
+          viewedBy: uid,
+          reactions: { user: uid },
+          "poll.options.$[].votes": uid,
+        },
+      }
+    ),
     OneToOneMessage.deleteMany({ participants: uid }),
     AudioCall.deleteMany({ $or: [{ from: uid }, { to: uid }] }),
     VideoCall.deleteMany({ $or: [{ from: uid }, { to: uid }] }),
     FriendRequest.deleteMany({ $or: [{ sender: uid }, { recipient: uid }] }),
-    User.updateMany({ friends: uid }, { $pull: { friends: uid, blocked_users: uid } }),
-    Group.updateMany({ members: uid }, { $pull: { members: uid, admins: uid } }),
+    User.updateMany(
+      {},
+      {
+        $pull: {
+          friends: uid,
+          blocked_users: uid,
+          "statusPrivacy.excludedIds": uid,
+          "statusPrivacy.includedIds": uid,
+          "audienceProfiles.$[].memberIds": uid,
+        },
+      }
+    ),
+    Group.updateMany(
+      { members: uid },
+      {
+        $pull: {
+          members: uid,
+          admins: uid,
+          ...(deletedGroupMsgIds.length > 0 ? { pinnedMessages: { $in: deletedGroupMsgIds } } : {}),
+        },
+      }
+    ),
+    ...ownedGroupOps,
     CallLink.deleteMany({ creator: uid }),
+    CallLink.updateMany({}, { $pull: { participants: uid } }),
     User.findByIdAndDelete(uid),
   ]);
+
+  const io = req.app.get("io");
+  if (io) {
+    const uidStr = String(uid);
+    io.to(uidStr).to(`user_${uidStr}`).emit("session_revoked", {
+      user_id: uidStr,
+      reason: "Account deleted.",
+    });
+    io.in(uidStr).disconnectSockets(true);
+  }
 
   res.status(200).json({
     status: "success",
@@ -638,9 +858,9 @@ exports.getGroupDetails = catchAsync(async (req, res) => {
     return res.status(400).json({ status: "error", message: "Invalid group ID" });
   }
   const group = await Group.findById(id)
-    .populate("members", "_id firstName lastName avatar status about lastSeen")
-    .populate("admins", "_id firstName lastName avatar")
-    .populate("createdBy", "_id firstName lastName avatar")
+    .populate("members", `_id firstName lastName avatar status about lastSeen privacy friends ${AUDIENCE_USER_SELECT}`)
+    .populate("admins", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+    .populate("createdBy", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
     .populate("pinnedMessages");
 
   if (!group) {
@@ -650,7 +870,32 @@ exports.getGroupDetails = catchAsync(async (req, res) => {
     return res.status(403).json({ status: "error", message: "You are not a member of this group" });
   }
 
-  res.status(200).json({ status: "success", data: group });
+  const viewerId = req.user._id;
+  const isViewerAdmin = ensureAdmin(group, viewerId);
+  const gObj = group.toObject();
+  if (!isViewerAdmin) {
+    delete gObj.inviteCode;
+  }
+  if (Array.isArray(gObj.pinnedMessages)) {
+    gObj.pinnedMessages = gObj.pinnedMessages
+      .filter((pm) => pm && !pm.deleted && !(pm.deletedFor || []).some((d) => String(d) === String(viewerId)))
+      .map(decryptMessageForClient);
+  }
+  if (Array.isArray(gObj.members)) {
+    gObj.members = gObj.members.map((m) =>
+      m ? resolveProfileForViewer(m, viewerId, { respectPrivacy: true }) : m
+    );
+  }
+  if (Array.isArray(gObj.admins)) {
+    gObj.admins = gObj.admins.map((a) =>
+      a ? resolveMinimalUserForViewer(a, viewerId, { respectPrivacy: true }) : a
+    );
+  }
+  if (gObj.createdBy) {
+    gObj.createdBy = resolveMinimalUserForViewer(gObj.createdBy, viewerId, { respectPrivacy: true });
+  }
+
+  res.status(200).json({ status: "success", data: gObj });
 });
 
 exports.updateGroupInfo = catchAsync(async (req, res) => {
@@ -662,12 +907,40 @@ exports.updateGroupInfo = catchAsync(async (req, res) => {
     return res.status(403).json({ status: "error", message: "Only admins can update group info" });
   }
 
+  const nextName = typeof req.body.name === "string" && req.body.name.trim() ? req.body.name.trim().slice(0, 64) : "";
+  const nextDesc = typeof req.body.description === "string" ? req.body.description.trim().slice(0, 300) : "";
+  const nextAvatar =
+    typeof req.body.avatar === "string" &&
+    req.body.avatar.trim().toLowerCase().startsWith("data:image/")
+      ? req.body.avatar.trim()
+      : "";
+  if (nextAvatar && nextAvatar.length > 2800000) {
+    return res.status(400).json({ status: "error", message: "Group avatar exceeds 2 MB limit." });
+  }
+  if (nextName || nextDesc || nextAvatar) {
+    const grpInfoMod = await enforceContentModeration({
+      userId: req.user._id,
+      surface: "group_profile",
+      contentType: nextAvatar ? "mixed" : "text",
+      text: nextName,
+      extraTexts: nextDesc ? [nextDesc] : [],
+      media: nextAvatar,
+      skipBurstCheck: true,
+    });
+    if (!grpInfoMod.allowed) {
+      return res.status(400).json({ status: "error", code: "CONTENT_BLOCKED", category: grpInfoMod.category, message: grpInfoMod.reason });
+    }
+  }
+
   if (typeof req.body.name === "string" && req.body.name.trim()) group.name = req.body.name.trim().slice(0, 64);
   if (typeof req.body.description === "string") group.description = req.body.description.trim().slice(0, 300);
   if (typeof req.body.avatar === "string") {
     const av = req.body.avatar.trim();
-    if (!av || isSafeHttpUrl(av) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(av)) {
-      group.avatar = av;
+    if (!av) {
+      group.avatar = "";
+    } else if (isSafeHttpUrl(av) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(av)) {
+      const storedAv = await storeMediaPayload(av, { folder: "trackon/groups", resourceType: "image", imageOnly: true });
+      group.avatar = storedAv.url;
     }
   }
   if (typeof req.body.disappearingTimer === "string" && Object.prototype.hasOwnProperty.call(TIMER_MS_MAP, req.body.disappearingTimer)) {
@@ -677,8 +950,10 @@ exports.updateGroupInfo = catchAsync(async (req, res) => {
   if (req.body.inviteEnabled !== undefined) group.inviteEnabled = Boolean(req.body.inviteEnabled);
 
   await group.save();
+  const safeGroupBroadcast = group.toObject();
+  delete safeGroupBroadcast.inviteCode;
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", group);
+  if (io) io.to(`group_${id}`).emit("group_updated", safeGroupBroadcast);
   res.status(200).json({ status: "success", data: group });
 });
 
@@ -710,7 +985,7 @@ exports.addGroupMembers = catchAsync(async (req, res) => {
     const gPriv = u.privacy?.groups || "Everyone";
     if (gPriv === "Nobody") continue;
     if (gPriv === "My Contacts") {
-      const isFriend = myFriendsSet.has(uidStr) || (u.friends || []).some((f) => String(f) === myIdStr);
+      const isFriend = (u.friends || []).some((f) => String(f) === myIdStr);
       if (!isFriend) continue;
     }
     group.members.push(u._id);
@@ -720,20 +995,12 @@ exports.addGroupMembers = catchAsync(async (req, res) => {
   }
   await group.save();
 
-  if (added.length > 0) {
-    const names = added.map((u) => u.firstName || "Member").join(", ");
-    await GroupMessage.create({
-      group: group._id,
-      sender: req.user._id,
-      type: "System",
-      text: `${req.user.firstName || "Admin"} added ${names}`,
-    });
-  }
-
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", group);
+  const safeGrp = group.toObject();
+  delete safeGrp.inviteCode;
+  if (io) io.to(`group_${id}`).emit("group_updated", safeGrp);
 
-  res.status(200).json({ status: "success", addedCount: added.length, data: group });
+  res.status(200).json({ status: "success", addedCount: added.length, data: safeGrp });
 });
 
 exports.removeGroupMember = catchAsync(async (req, res) => {
@@ -750,13 +1017,16 @@ exports.removeGroupMember = catchAsync(async (req, res) => {
   if (String(group.createdBy) === String(memberId) && !isSelf) {
     return res.status(403).json({ status: "error", message: "The group creator cannot be removed" });
   }
-  const removedUser = await User.findById(memberId).select("firstName lastName").lean();
-  const removedFullName = `${removedUser?.firstName || ""} ${removedUser?.lastName || ""}`.trim();
   group.members = group.members.filter((m) => String(m) !== String(memberId));
   group.admins = (group.admins || []).filter((a) => String(a) !== String(memberId));
-  if (removedFullName && Array.isArray(group.memberNames)) {
-    group.memberNames = group.memberNames.filter((n) => n !== removedFullName);
-  }
+  // Recompute memberNames from actual remaining members so duplicate full names never collide
+  const remainingUsers = await User.find({ _id: { $in: group.members } })
+    .select("firstName lastName")
+    .lean();
+  group.memberNames = remainingUsers
+    .map((u) => `${u.firstName || ""} ${u.lastName || ""}`.trim())
+    .filter(Boolean);
+
   // If creator leaves voluntarily, transfer ownership to an admin or remaining member
   if (String(group.createdBy) === String(memberId)) {
     const nextOwner = group.admins[0] || group.members[0];
@@ -777,7 +1047,16 @@ exports.removeGroupMember = catchAsync(async (req, res) => {
   });
 
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", group);
+  if (io) {
+    const midStr = String(memberId);
+    // Evict removed member's sockets from the group room immediately so they stop receiving messages
+    io.in(midStr).socketsLeave(`group_${id}`);
+    io.in(`user_${midStr}`).socketsLeave(`group_${id}`);
+    const safeGrp = group.toObject();
+    delete safeGrp.inviteCode;
+    io.to(`group_${id}`).emit("group_updated", safeGrp);
+    io.to(midStr).to(`user_${midStr}`).emit("groups_updated", { deletedId: String(id) });
+  }
 
   res.status(200).json({ status: "success", data: group });
 });
@@ -799,8 +1078,10 @@ exports.promoteGroupAdmin = catchAsync(async (req, res) => {
     group.admins = [...(group.admins || []), memberId];
     await group.save();
   }
+  const safeGrp = group.toObject();
+  delete safeGrp.inviteCode;
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", group);
+  if (io) io.to(`group_${id}`).emit("group_updated", safeGrp);
   res.status(200).json({ status: "success", data: group });
 });
 
@@ -816,8 +1097,10 @@ exports.demoteGroupAdmin = catchAsync(async (req, res) => {
   }
   group.admins = (group.admins || []).filter((a) => String(a) !== String(memberId));
   await group.save();
+  const safeGrp = group.toObject();
+  delete safeGrp.inviteCode;
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", group);
+  if (io) io.to(`group_${id}`).emit("group_updated", safeGrp);
   res.status(200).json({ status: "success", data: group });
 });
 
@@ -855,24 +1138,38 @@ exports.joinGroupByInvite = catchAsync(async (req, res) => {
     if (isBlocked) {
       return res.status(403).json({ status: "error", message: "Unable to join this group" });
     }
-    group.members.push(req.user._id);
-    group.memberNames.push(`${req.user.firstName || ""} ${req.user.lastName || ""}`.trim());
-    await group.save();
+    const memberName = `${req.user.firstName || ""} ${req.user.lastName || ""}`.trim();
+    const updatedGroup = await Group.findOneAndUpdate(
+      { _id: group._id, inviteEnabled: true, members: { $ne: req.user._id }, "members.255": { $exists: false } },
+      {
+        $addToSet: { members: req.user._id },
+        ...(memberName ? { $push: { memberNames: memberName } } : {}),
+      },
+      { returnDocument: "after" }
+    );
+    if (!updatedGroup) {
+      return res.status(400).json({ status: "error", message: "Could not join group (already a member or group is full)." });
+    }
     await GroupMessage.create({
       group: group._id,
       sender: req.user._id,
       type: "System",
       text: `${req.user.firstName || "Someone"} joined via invite link`,
     });
+    const safeGrp = updatedGroup.toObject();
+    delete safeGrp.inviteCode;
+    const io = req.app.get("io");
+    if (io) io.to(`group_${group._id}`).emit("group_updated", safeGrp);
+    return res.status(200).json({ status: "success", data: safeGrp });
   }
-  const io = req.app.get("io");
-  if (io) io.to(`group_${group._id}`).emit("group_updated", group);
-  res.status(200).json({ status: "success", data: group });
+  const safeExisting = group.toObject();
+  if (!ensureAdmin(group, req.user._id)) delete safeExisting.inviteCode;
+  res.status(200).json({ status: "success", data: safeExisting });
 });
 
 exports.getGroupMessages = catchAsync(async (req, res) => {
   const { id } = req.params;
-  const limit = Math.min(Number(req.query.limit) || 50, 100);
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 100));
   if (!isValidId(id)) return res.status(400).json({ status: "error", message: "Invalid group ID" });
   const group = await Group.findById(id);
   if (!group) return res.status(404).json({ status: "error", message: "Group not found" });
@@ -883,20 +1180,40 @@ exports.getGroupMessages = catchAsync(async (req, res) => {
   const query = {
     group: id,
     deletedFor: { $ne: req.user._id },
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
   };
   if (req.query.before) {
-    query.createdAt = { $lt: new Date(req.query.before) };
+    const beforeDate = new Date(req.query.before);
+    if (!isNaN(beforeDate.getTime())) {
+      query.createdAt = { $lt: beforeDate };
+    }
   }
 
   const docs = await GroupMessage.find(query)
-    .populate("sender", "_id firstName lastName avatar")
-    .populate("reactions.user", "_id firstName lastName")
+    .populate("sender", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+    .populate("reactions.user", `_id firstName lastName privacy friends ${AUDIENCE_USER_SELECT}`)
     .sort({ createdAt: -1 })
     .limit(limit);
 
+  const viewerId = req.user._id;
+  const resolvedDocs = docs.reverse().map((d) => {
+    const obj = decryptMessageForClient(d.toObject());
+    if (obj.sender) {
+      obj.sender = resolveMinimalUserForViewer(obj.sender, viewerId, { respectPrivacy: true });
+    }
+    if (Array.isArray(obj.reactions)) {
+      obj.reactions = obj.reactions.map((r) => {
+        if (!r.user) return r;
+        const ru = resolveMinimalUserForViewer(r.user, viewerId, { respectPrivacy: true });
+        return { ...r, user: { _id: ru._id, firstName: ru.firstName, lastName: ru.lastName } };
+      });
+    }
+    return obj;
+  });
+
   res.status(200).json({
     status: "success",
-    data: docs.reverse(),
+    data: resolvedDocs,
   });
 });
 
@@ -924,13 +1241,83 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
     location = null,
     song = null,
     viewOnce = false,
+    moderationFrames = [],
   } = req.body;
 
   const allowedTypes = ["Text", "Media", "Image", "Video", "Audio", "Voice", "Document", "Doc", "Poll", "Location", "Link", "Sticker"];
-  const safeType = allowedTypes.includes(type) ? type : "Text";
+  const rawSafeType = allowedTypes.includes(type) ? type : "Text";
+  const safeType =
+    rawSafeType === "Image" || rawSafeType === "Video"
+      ? "Media"
+      : rawSafeType === "Doc"
+      ? "Document"
+      : rawSafeType;
   const safeText = String(text || "").slice(0, 4000);
   if (safeType === "Text" && !safeText.trim()) {
     return res.status(400).json({ status: "error", message: "Message text is required" });
+  }
+
+  let builtReplyTo = undefined;
+  if (isValidId(replyTo)) {
+    const refMsg = await GroupMessage.findOne({ _id: replyTo, group: id, deleted: { $ne: true }, deletedFor: { $ne: req.user._id } })
+      .populate("sender", "firstName lastName")
+      .lean();
+    if (refMsg) {
+      builtReplyTo = {
+        messageId: refMsg._id,
+        text: decryptTextAtRest(refMsg.text || "").slice(0, 160),
+        senderName: `${refMsg.sender?.firstName || ""} ${refMsg.sender?.lastName || ""}`.trim().slice(0, 60) || "Member",
+      };
+    }
+  }
+
+  const safeLocation =
+    safeType === "Location" &&
+    location &&
+    typeof location === "object" &&
+    Number.isFinite(Number(location.lat)) &&
+    Number.isFinite(Number(location.lng)) &&
+    Math.abs(Number(location.lat)) <= 90 &&
+    Math.abs(Number(location.lng)) <= 180
+      ? {
+          lat: Number(location.lat),
+          lng: Number(location.lng),
+          label: String(location.label || "Shared Location").trim().slice(0, 120),
+        }
+      : undefined;
+
+  const safeSong = sanitizeMoodNoteSong(song) || undefined;
+
+  const grpExtras = [];
+  if (poll?.question) grpExtras.push(String(poll.question));
+  if (Array.isArray(poll?.options)) {
+    poll.options.forEach((o) => grpExtras.push(String(typeof o === "string" ? o : o?.text || "")));
+  }
+  if (location?.label) grpExtras.push(String(location.label));
+  if (song?.title) grpExtras.push(String(song.title));
+  if (song?.artist) grpExtras.push(String(song.artist));
+  const grpKind =
+    typeof file === "string" && file.startsWith("data:video/")
+      ? "video"
+      : typeof file === "string" && file.startsWith("data:image/")
+      ? "image"
+      : safeType === "Voice" || safeType === "Audio"
+      ? "audio"
+      : file
+      ? "document"
+      : "text";
+  const msgMod = await enforceContentModeration({
+    userId: req.user._id,
+    surface: file ? "group_media" : "group_message",
+    contentType: grpKind,
+    text: safeText,
+    extraTexts: grpExtras,
+    media: file,
+    fileName: String(fileName || ""),
+    moderationFrames,
+  });
+  if (!msgMod.allowed) {
+    return res.status(400).json({ status: "error", code: "CONTENT_BLOCKED", category: msgMod.category, message: msgMod.reason });
   }
 
   let storedFile = file;
@@ -949,9 +1336,9 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
     text: safeText,
     file: storedFile,
     fileName: String(fileName || "").slice(0, 200),
-    duration: Number(duration) || 0,
-    replyTo: isValidId(replyTo) ? replyTo : undefined,
-    mentions: Array.isArray(mentions) ? mentions.filter(isValidId) : [],
+    duration: Number.isFinite(Number(duration)) ? Math.max(0, Math.min(3600, Number(duration))) : 0,
+    replyTo: builtReplyTo,
+    mentions: Array.isArray(mentions) ? mentions.filter(isValidId).slice(0, 50) : [],
     poll:
       safeType === "Poll" && poll?.question && Array.isArray(poll.options)
         ? {
@@ -963,8 +1350,8 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
             multiSelect: Boolean(poll.multiSelect),
           }
         : undefined,
-    location: safeType === "Location" && location ? location : undefined,
-    song: song || undefined,
+    location: safeLocation,
+    song: safeSong,
     viewOnce: Boolean(viewOnce),
     readBy: [req.user._id],
     expiresAt,
@@ -973,25 +1360,53 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
   await msg.populate("sender", "_id firstName lastName avatar");
 
   const preview =
-    type === "Poll"
-      ? `📊 Poll: ${poll?.question || "Vote now"}`
-      : type === "Location"
-      ? `📍 Location shared`
-      : type === "Voice"
+    safeType === "Poll"
+      ? "📊 Poll"
+      : safeType === "Location"
+      ? "📍 Location shared"
+      : safeType === "Voice"
       ? "🎤 Voice message"
-      : text || fileName || "Attachment";
+      : safeType === "Media"
+      ? "📷 Media"
+      : safeType === "Document"
+      ? "📄 Document"
+      : safeType === "Sticker"
+      ? "Sticker"
+      : "New message";
 
-  group.lastMessage = `${req.user.firstName || "User"}: ${preview}`.slice(0, 120);
+  group.lastMessage = preview;
   group.lastMessageAt = new Date();
-  group.lastMessageSender = req.user.firstName || "";
+  group.lastMessageSender = req.user.audienceProfilesEnabled ? "" : req.user.firstName || "";
   await group.save();
 
   const io = req.app.get("io");
+  const safeMsgObj = decryptMessageForClient(msg.toObject());
   if (io) {
-    io.to(`group_${id}`).emit("group_new_message", { groupId: id, message: msg });
+    if (req.user.audienceProfilesEnabled) {
+      emitEventWithAudienceProfile(
+        io,
+        req.user,
+        (group.members || []).map(String),
+        "group_new_message",
+        (resolved) => ({
+          groupId: id,
+          message: {
+            ...safeMsgObj,
+            sender: {
+              _id: resolved._id,
+              firstName: resolved.firstName,
+              lastName: resolved.lastName,
+              avatar: resolved.avatar,
+            },
+          },
+        })
+      );
+    } else {
+      io.to(`group_${id}`).emit("group_new_message", { groupId: id, message: safeMsgObj });
+    }
   }
 
-  res.status(201).json({ status: "success", data: msg });
+  res.status(201).json({ status: "success", data: safeMsgObj });
 });
 
 exports.voteGroupPoll = catchAsync(async (req, res) => {
@@ -1005,11 +1420,12 @@ exports.voteGroupPoll = catchAsync(async (req, res) => {
   if (!ensureMember(group, req.user._id)) {
     return res.status(403).json({ status: "error", message: "Not a member of this group" });
   }
-  const msg = await GroupMessage.findOne({ _id: msgId, group: id, type: "Poll" });
+  const msg = await GroupMessage.findOne({ _id: msgId, group: id, type: "Poll", deleted: { $ne: true } });
   if (!msg || !msg.poll) return res.status(404).json({ status: "error", message: "Poll not found" });
+  if (msg.poll.closed) return res.status(400).json({ status: "error", message: "This poll is closed" });
 
-  const idx = Number(optionIndex);
-  if (isNaN(idx) || idx < 0 || idx >= msg.poll.options.length) {
+  const idx = typeof optionIndex === "number" ? optionIndex : Number(String(optionIndex ?? "").trim());
+  if (!Number.isInteger(idx) || idx < 0 || idx >= msg.poll.options.length) {
     return res.status(400).json({ status: "error", message: "Invalid option" });
   }
   const uid = String(req.user._id);
@@ -1023,9 +1439,10 @@ exports.voteGroupPoll = catchAsync(async (req, res) => {
   target.votes = exists ? target.votes.filter((v) => String(v) !== uid) : [...target.votes, req.user._id];
   await msg.save();
 
+  const safeMsg = decryptMessageForClient(msg.toObject());
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_message_updated", { groupId: id, message: msg });
-  res.status(200).json({ status: "success", data: msg });
+  if (io) io.to(`group_${id}`).emit("group_message_updated", { groupId: id, message: safeMsg });
+  res.status(200).json({ status: "success", data: safeMsg });
 });
 
 // ==========================================
@@ -1058,42 +1475,51 @@ exports.globalSearch = catchAsync(async (req, res) => {
         "messages.deleted_for": 1,
       }
     )
-      .populate("participants", "_id firstName lastName avatar")
+      .populate("participants", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
       .lean(),
     Group.find({ members: uid }).select("_id name avatar").lean(),
     User.find({ blocked_users: uid }).select("_id").lean(),
-    User.find({
-      _id: { $nin: [uid, ...myBlocked] },
-      verified: true,
-      $or: [{ firstName: regex }, { lastName: regex }],
-    })
-      .select("_id firstName lastName avatar status about privacy")
+    User.find(
+      buildDiscoverableUserQuery({
+        _id: { $nin: [uid, ...myBlocked] },
+        $or: [{ firstName: regex }, { lastName: regex }],
+      })
+    )
+      .select(`_id firstName lastName avatar status about privacy friends ${AUDIENCE_USER_SELECT}`)
       .limit(10)
       .lean(),
   ]);
   const blockedMeSet = new Set(blockedMe.map((u) => String(u._id)));
   const safeContacts = contacts
     .filter((c) => !blockedMeSet.has(String(c._id)))
-    .map((c) => ({
-      _id: c._id,
-      firstName: c.firstName,
-      lastName: c.lastName,
-      avatar: c.privacy?.profilePhoto === "Nobody" ? "" : c.avatar,
-      status: c.privacy?.lastSeen === "Nobody" ? "Offline" : c.status,
-      about: c.privacy?.about === "Nobody" ? "" : c.about,
-    }));
+    .map((c) => {
+      const resolved = resolveProfileForViewer(c, uid, { respectPrivacy: true });
+      return {
+        _id: resolved._id,
+        firstName: resolved.firstName,
+        lastName: resolved.lastName,
+        avatar: resolved.avatar,
+        status: resolved.status,
+        about: resolved.about,
+      };
+    })
+    .filter((c) => regex.test(c.firstName || "") || regex.test(c.lastName || ""));
 
   const messages = [];
   const files = [];
   const links = [];
 
   for (const c of convs) {
-    const partner = (c.participants || []).find((p) => String(p._id) !== String(uid));
+    const rawPartner = (c.participants || []).find((p) => String(p._id) !== String(uid));
+    const partner = rawPartner
+      ? resolveProfileForViewer(rawPartner, uid, { respectPrivacy: true })
+      : null;
     const partnerName = partner ? `${partner.firstName || ""} ${partner.lastName || ""}`.trim() : "Chat";
     for (const m of c.messages || []) {
       if (m.deleted) continue;
       if ((m.deleted_for || []).some((id) => String(id) === String(uid))) continue;
-      const textMatch = m.text && regex.test(m.text);
+      const plainText = decryptTextAtRest(m.text || "");
+      const textMatch = plainText && regex.test(plainText);
       const fileMatch = m.fileName && regex.test(m.fileName);
       if (textMatch || fileMatch) {
         const hit = {
@@ -1102,45 +1528,53 @@ exports.globalSearch = catchAsync(async (req, res) => {
           partnerName,
           partnerAvatar: partner?.avatar || "",
           type: m.type,
-          text: m.text || "",
+          text: plainText,
           fileName: m.fileName || "",
           created_at: m.created_at,
         };
         if (messages.length < 40) messages.push(hit);
         if (m.fileName && files.length < 20) files.push(hit);
-        if (m.text && /https?:\/\//i.test(m.text) && links.length < 20) links.push(hit);
+        if (plainText && /https?:\/\//i.test(plainText) && links.length < 20) links.push(hit);
       }
     }
   }
 
   const groupIds = myGroups.map((g) => g._id);
   const groupNameMap = new Map(myGroups.map((g) => [String(g._id), g.name]));
-  const gMsgs = groupIds.length
+  const rawGMsgs = groupIds.length
     ? await GroupMessage.find({
         group: { $in: groupIds },
         deleted: { $ne: true },
-        $or: [{ text: regex }, { fileName: regex }],
+        deletedFor: { $ne: uid },
       })
-        .populate("sender", "_id firstName lastName")
+        .select("-file")
+        .populate("sender", `_id firstName lastName privacy friends ${AUDIENCE_USER_SELECT}`)
         .sort({ createdAt: -1 })
-        .limit(25)
+        .limit(200)
         .lean()
     : [];
+  const gMsgs = rawGMsgs
+    .map((m) => ({ ...m, text: decryptTextAtRest(m.text || "") }))
+    .filter((m) => (m.text && regex.test(m.text)) || (m.fileName && regex.test(m.fileName)))
+    .slice(0, 25);
 
   res.status(200).json({
     status: "success",
     data: {
       messages: messages.sort((a, b) => new Date(b.created_at) - new Date(a.created_at)),
-      groupMessages: gMsgs.map((m) => ({
-        id: m._id,
-        groupId: m.group,
-        groupName: groupNameMap.get(String(m.group)) || "Group",
-        senderName: `${m.sender?.firstName || ""} ${m.sender?.lastName || ""}`.trim(),
-        text: m.text,
-        type: m.type,
-        fileName: m.fileName,
-        createdAt: m.createdAt,
-      })),
+      groupMessages: gMsgs.map((m) => {
+        const sender = m.sender ? resolveMinimalUserForViewer(m.sender, uid, { respectPrivacy: true }) : null;
+        return {
+          id: m._id,
+          groupId: m.group,
+          groupName: groupNameMap.get(String(m.group)) || "Group",
+          senderName: `${sender?.firstName || ""} ${sender?.lastName || ""}`.trim(),
+          text: m.text,
+          type: m.type,
+          fileName: m.fileName,
+          createdAt: m.createdAt,
+        };
+      }),
       files,
       links,
       contacts: safeContacts,
@@ -1153,11 +1587,19 @@ exports.globalSearch = catchAsync(async (req, res) => {
 // ==========================================
 exports.getScheduledMessages = catchAsync(async (req, res) => {
   const list = await ScheduledMessage.find({ owner: req.user._id })
-    .populate("to", "_id firstName lastName avatar")
+    .populate("to", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
     .populate("groupId", "_id name avatar")
     .sort({ status: 1, sendAt: 1 })
     .limit(100);
-  res.status(200).json({ status: "success", data: list });
+  const viewerId = req.user._id;
+  const resolved = list.map((item) => {
+    const obj = decryptMessageForClient(item.toObject());
+    if (obj.to) {
+      obj.to = resolveMinimalUserForViewer(obj.to, viewerId, { respectPrivacy: true });
+    }
+    return obj;
+  });
+  res.status(200).json({ status: "success", data: resolved });
 });
 
 exports.createScheduledMessage = catchAsync(async (req, res) => {
@@ -1175,6 +1617,16 @@ exports.createScheduledMessage = catchAsync(async (req, res) => {
 
   if (!text || !String(text).trim()) {
     return res.status(400).json({ status: "error", message: "Message text is required" });
+  }
+  const schedMod = await enforceContentModeration({
+    userId: req.user._id,
+    surface: "scheduled_message",
+    contentType: "text",
+    text: String(text),
+    skipBurstCheck: true,
+  });
+  if (!schedMod.allowed) {
+    return res.status(400).json({ status: "error", code: "CONTENT_BLOCKED", category: schedMod.category, message: schedMod.reason });
   }
   if (scope !== "direct" && scope !== "group") {
     return res.status(400).json({ status: "error", message: "Invalid scheduling scope" });
@@ -1257,9 +1709,9 @@ exports.createScheduledMessage = catchAsync(async (req, res) => {
   const doc = await ScheduledMessage.create({
     owner: req.user._id,
     scope,
-    conversationId: isValidId(conversationId) ? conversationId : null,
-    groupId: isValidId(groupId) ? groupId : null,
-    to: resolvedTo,
+    conversationId: scope === "direct" && isValidId(conversationId) ? conversationId : null,
+    groupId: scope === "group" && isValidId(groupId) ? groupId : null,
+    to: scope === "direct" ? resolvedTo : null,
     type: safeType,
     text: String(text).trim().slice(0, 4000),
     sendAt: sendDate,
@@ -1269,12 +1721,13 @@ exports.createScheduledMessage = catchAsync(async (req, res) => {
   await doc.populate("to", "_id firstName lastName avatar");
   await doc.populate("groupId", "_id name avatar");
 
+  const safeSchedDoc = decryptMessageForClient(doc.toObject());
   const io = req.app.get("io");
   if (io) {
     const uid = String(req.user._id);
-    io.to(uid).to(`user_${uid}`).emit("time_chat_updated", { action: "created", item: doc });
+    io.to(uid).to(`user_${uid}`).emit("time_chat_updated", { action: "created", item: safeSchedDoc });
   }
-  res.status(201).json({ status: "success", data: doc });
+  res.status(201).json({ status: "success", data: safeSchedDoc });
 });
 
 exports.updateScheduledMessage = catchAsync(async (req, res) => {
@@ -1290,6 +1743,16 @@ exports.updateScheduledMessage = catchAsync(async (req, res) => {
   }
 
   if (typeof req.body.text === "string" && req.body.text.trim()) {
+    const updMod = await enforceContentModeration({
+      userId: req.user._id,
+      surface: "scheduled_message",
+      contentType: "text",
+      text: req.body.text.trim(),
+      skipBurstCheck: true,
+    });
+    if (!updMod.allowed) {
+      return res.status(400).json({ status: "error", code: "CONTENT_BLOCKED", category: updMod.category, message: updMod.reason });
+    }
     doc.text = req.body.text.trim().slice(0, 4000);
   }
   if (req.body.delayMinutes !== undefined && Number(req.body.delayMinutes) > 0) {
@@ -1326,12 +1789,13 @@ exports.updateScheduledMessage = catchAsync(async (req, res) => {
   await doc.populate("to", "_id firstName lastName avatar");
   await doc.populate("groupId", "_id name avatar");
 
+  const safeUpdDoc = decryptMessageForClient(doc.toObject());
   const io = req.app.get("io");
   if (io) {
     const uid = String(req.user._id);
-    io.to(uid).to(`user_${uid}`).emit("time_chat_updated", { action: "updated", item: doc });
+    io.to(uid).to(`user_${uid}`).emit("time_chat_updated", { action: "updated", item: safeUpdDoc });
   }
-  res.status(200).json({ status: "success", data: doc });
+  res.status(200).json({ status: "success", data: safeUpdDoc });
 });
 
 exports.sendScheduledMessageNow = catchAsync(async (req, res) => {
@@ -1340,7 +1804,7 @@ exports.sendScheduledMessageNow = catchAsync(async (req, res) => {
   const doc = await ScheduledMessage.findOneAndUpdate(
     { _id: id, owner: req.user._id, status: "pending" },
     { $set: { status: "sending", sendingStartedAt: new Date() }, $inc: { deliveryAttempts: 1 } },
-    { new: true }
+    { returnDocument: "after" }
   );
   if (!doc) {
     return res.status(404).json({ status: "error", message: "Pending Time Chat message not found" });
@@ -1349,12 +1813,11 @@ exports.sendScheduledMessageNow = catchAsync(async (req, res) => {
   const io = req.app.get("io");
   try {
     await deliverScheduledMessage(io, doc);
-    res.status(200).json({ status: "success", message: "Sent now!", data: doc });
+    res.status(200).json({ status: "success", message: "Sent now!", data: decryptMessageForClient(doc.toObject()) });
   } catch (err) {
-    doc.status = "failed";
-    doc.error = String(err?.message || err);
-    await doc.save();
-    res.status(400).json({ status: "error", message: doc.error });
+    const safeErr = err?.code === "CONTENT_BLOCKED" ? err.message : "Failed to deliver scheduled message.";
+    await ScheduledMessage.updateOne({ _id: doc._id }, { $set: { status: "failed", error: safeErr } }).catch(() => {});
+    res.status(400).json({ status: "error", message: safeErr });
   }
 });
 
@@ -1364,7 +1827,7 @@ exports.deleteScheduledMessage = catchAsync(async (req, res) => {
   const updated = await ScheduledMessage.findOneAndUpdate(
     { _id: id, owner: req.user._id, status: { $in: ["pending", "failed"] } },
     { $set: { status: "cancelled" } },
-    { new: true }
+    { returnDocument: "after" }
   );
   if (!updated) {
     return res.status(404).json({ status: "error", message: "Pending Time Chat message not found" });
@@ -1393,36 +1856,103 @@ exports.getMoodNotes = catchAsync(async (req, res) => {
     author: { $in: [...visibleIds, req.user._id] },
     expiresAt: { $gt: new Date() },
   })
-    .populate("author", "_id firstName lastName avatar")
+    .populate("author", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
     .sort({ createdAt: -1 });
-  res.status(200).json({ status: "success", data: notes });
+  const viewerId = req.user._id;
+  const resolvedNotes = notes.map((n) => {
+    const obj = n.toObject();
+    if (obj.author) {
+      obj.author = resolveMinimalUserForViewer(obj.author, viewerId, { respectPrivacy: true });
+    }
+    return obj;
+  });
+  res.status(200).json({ status: "success", data: resolvedNotes });
 });
+
+function sanitizeMoodNoteSong(rawSong) {
+  if (!rawSong || typeof rawSong !== "object") return null;
+  const title = String(rawSong.title || "").trim().slice(0, 120);
+  if (!title) return null;
+  const rawColor = String(rawSong.color || "").trim();
+  const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : "#1DB954";
+  const previewUrl = isSafeHttpUrl(rawSong.previewUrl)
+    ? String(rawSong.previewUrl).trim().slice(0, 1000)
+    : "";
+  const coverUrl = isSafeHttpUrl(rawSong.coverUrl)
+    ? String(rawSong.coverUrl).trim().slice(0, 1000)
+    : "";
+  return {
+    id: String(rawSong.id || "").trim().slice(0, 120),
+    title,
+    artist: String(rawSong.artist || "").trim().slice(0, 120),
+    category: String(rawSong.category || "").trim().slice(0, 40),
+    previewUrl,
+    coverUrl,
+    emoji: String(rawSong.emoji || "🎵").trim().slice(0, 8) || "🎵",
+    color,
+    synthId: String(rawSong.synthId || "").trim().slice(0, 60),
+  };
+}
 
 exports.upsertMoodNote = catchAsync(async (req, res) => {
   const text = String(req.body.text || "").trim().slice(0, 60);
   const emoji = String(req.body.emoji || "💬").slice(0, 8);
-  const background = req.body.background || "linear-gradient(135deg, #667eea 0%, #764ba2 100%)";
-  if (!text) return res.status(400).json({ status: "error", message: "Note text is required" });
+  const song = sanitizeMoodNoteSong(req.body.song);
+  const rawBg = typeof req.body.background === "string" ? req.body.background.trim().slice(0, 140) : "";
+  const background =
+    rawBg && (/^#[0-9a-f]{3,8}$/i.test(rawBg) || (/^linear-gradient\([0-9a-zA-Z\s,#%().-]+\)$/.test(rawBg) && !/url\s*\(/i.test(rawBg)))
+      ? rawBg
+      : "linear-gradient(135deg, #667eea 0%, #764ba2 100%)";
+  if (!text && !song) {
+    return res
+      .status(400)
+      .json({ status: "error", message: "Please add note text or choose a song" });
+  }
 
-  await MoodNote.deleteMany({ author: req.user._id });
+  const noteMod = await enforceContentModeration({
+    userId: req.user._id,
+    surface: "mood_note",
+    contentType: "text",
+    text,
+    extraTexts: song ? [song.title, song.artist].filter(Boolean) : [],
+    skipBurstCheck: true,
+  });
+  if (!noteMod.allowed) {
+    return res.status(400).json({ status: "error", code: "CONTENT_BLOCKED", category: noteMod.category, message: noteMod.reason });
+  }
+
+  // Create/validate new note BEFORE deleting previous note so errors never destroy existing note
   const note = await MoodNote.create({
     author: req.user._id,
     text,
-    emoji,
+    emoji: emoji || (song ? "🎵" : "💬"),
+    song,
     background,
     expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
   });
+  await MoodNote.deleteMany({ author: req.user._id, _id: { $ne: note._id } });
   await note.populate("author", "_id firstName lastName avatar");
 
   const io = req.app.get("io");
   if (io) {
     const uid = String(req.user._id);
     const friendIds = (req.user.friends || []).map((f) => String(f?._id || f));
-    let chain = io.to(uid).to(`user_${uid}`);
-    friendIds.forEach((fid) => {
-      chain = chain.to(fid).to(`user_${fid}`);
-    });
-    chain.emit("mood_note_updated", note);
+    const noteObj = note.toObject();
+    emitEventWithAudienceProfile(
+      io,
+      req.user,
+      [uid, ...friendIds],
+      "mood_note_updated",
+      (resolved) => ({
+        ...noteObj,
+        author: {
+          _id: resolved._id,
+          firstName: resolved.firstName,
+          lastName: resolved.lastName,
+          avatar: resolved.avatar,
+        },
+      })
+    );
   }
   res.status(201).json({ status: "success", data: note });
 });
@@ -1450,19 +1980,36 @@ exports.reactToStatus = catchAsync(async (req, res) => {
   const emoji = String(req.body.emoji || "").trim().slice(0, 8);
   if (!isValidId(id) || !emoji) return res.status(400).json({ status: "error", message: "Status ID and emoji required" });
   const statusDoc = await Status.findById(id);
-  if (!statusDoc) return res.status(404).json({ status: "error", message: "Status not found" });
+  if (
+    !statusDoc ||
+    statusDoc.publishStatus === "scheduled" ||
+    statusDoc.publishStatus === "publishing" ||
+    (statusDoc.expiresAt && statusDoc.expiresAt <= new Date() && !statusDoc.isHighlight)
+  ) {
+    return res.status(404).json({ status: "error", message: "Status not found or has expired" });
+  }
 
   const authorId = String(statusDoc.author);
   const uid = String(req.user._id);
+  let reactorForAuthor = { _id: req.user._id, firstName: req.user.firstName, lastName: req.user.lastName };
   if (authorId !== uid) {
     const author = await User.findById(authorId).select("friends blocked_users").lean();
     const isFriend = (author?.friends || []).some((f) => String(f) === uid);
     const isBlocked =
       (author?.blocked_users || []).some((b) => String(b) === uid) ||
       (req.user.blocked_users || []).some((b) => String(b) === authorId);
-    if (!isFriend || isBlocked) {
+    const mode = statusDoc.privacy?.mode || "contacts";
+    const allowedByPrivacy =
+      mode === "contacts"
+        ? true
+        : mode === "except"
+        ? !(statusDoc.privacy?.excludedIds || []).some((eid) => String(eid) === uid)
+        : (statusDoc.privacy?.includedIds || []).some((iid) => String(iid) === uid);
+    if (!isFriend || isBlocked || !allowedByPrivacy) {
       return res.status(403).json({ status: "error", message: "Not authorized to react to this status" });
     }
+    const resolvedReactor = resolveMinimalUserForViewer(req.user, authorId, { respectPrivacy: true });
+    if (resolvedReactor) reactorForAuthor = resolvedReactor;
   }
 
   const existingIdx = (statusDoc.reactions || []).findIndex((r) => String(r.user) === uid);
@@ -1479,7 +2026,7 @@ exports.reactToStatus = catchAsync(async (req, res) => {
     io.to(authorId).to(`user_${authorId}`).emit("status_reacted", {
       statusId: statusDoc._id,
       authorId: statusDoc.author,
-      user: { _id: req.user._id, firstName: req.user.firstName, lastName: req.user.lastName },
+      user: reactorForAuthor,
       emoji,
     });
   }
@@ -1490,7 +2037,9 @@ exports.toggleStatusHighlight = catchAsync(async (req, res) => {
   const { id } = req.params;
   if (!isValidId(id)) return res.status(400).json({ status: "error", message: "Invalid status ID" });
   const statusDoc = await Status.findById(id);
-  if (!statusDoc) return res.status(404).json({ status: "error", message: "Status not found" });
+  if (!statusDoc || statusDoc.publishStatus === "scheduled" || statusDoc.publishStatus === "publishing") {
+    return res.status(404).json({ status: "error", message: "Status not found" });
+  }
   if (String(statusDoc.author) !== String(req.user._id)) {
     return res.status(403).json({ status: "error", message: "Only the author can highlight a status" });
   }
@@ -1499,7 +2048,9 @@ exports.toggleStatusHighlight = catchAsync(async (req, res) => {
     statusDoc.highlightTitle = String(req.body.title || "Highlight").trim().slice(0, 40);
     statusDoc.expiresAt = null; // Prevents Mongo TTL deletion
   } else {
-    statusDoc.expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    // Preserve original 24h window from createdAt rather than re-publishing expired content
+    const baseMs = statusDoc.createdAt ? new Date(statusDoc.createdAt).getTime() : Date.now();
+    statusDoc.expiresAt = new Date(baseMs + 24 * 60 * 60 * 1000);
   }
   await statusDoc.save({ validateModifiedOnly: true });
   res.status(200).json({ status: "success", data: statusDoc });
@@ -1509,7 +2060,8 @@ exports.getHighlights = catchAsync(async (req, res) => {
   const targetUserId = req.params.userId === "me" ? req.user._id : req.params.userId;
   if (!isValidId(targetUserId)) return res.status(400).json({ status: "error", message: "Invalid user ID" });
   const myId = String(req.user._id);
-  if (String(targetUserId) !== myId) {
+  const isSelf = String(targetUserId) === myId;
+  if (!isSelf) {
     const target = await User.findById(targetUserId).select("friends blocked_users").lean();
     if (!target) return res.status(404).json({ status: "error", message: "User not found" });
     const isFriend = (target.friends || []).some((f) => String(f) === myId);
@@ -1520,10 +2072,36 @@ exports.getHighlights = catchAsync(async (req, res) => {
       return res.status(403).json({ status: "error", message: "Not authorized to view highlights" });
     }
   }
-  const docs = await Status.find({ author: targetUserId, isHighlight: true })
-    .populate("author", "_id firstName lastName avatar")
-    .sort({ createdAt: -1 });
-  res.status(200).json({ status: "success", data: docs });
+  const docs = await Status.find({
+    author: targetUserId,
+    isHighlight: true,
+    publishStatus: { $nin: ["scheduled", "publishing"] },
+  })
+    .populate("author", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
+
+  const safeDocs = docs
+    .filter((d) => {
+      if (isSelf) return true;
+      const mode = d.privacy?.mode || "contacts";
+      if (mode === "except") return !(d.privacy?.excludedIds || []).some((eid) => String(eid) === myId);
+      if (mode === "only") return (d.privacy?.includedIds || []).some((iid) => String(iid) === myId);
+      return true;
+    })
+    .map((d) => {
+      const out = { ...d };
+      if (!isSelf) {
+        delete out.privacy;
+        delete out.viewers;
+      }
+      if (out.author) {
+        out.author = resolveMinimalUserForViewer(out.author, myId, { respectPrivacy: true });
+      }
+      return out;
+    });
+  res.status(200).json({ status: "success", data: safeDocs });
 });
 
 exports.updateStatusPrivacy = catchAsync(async (req, res) => {
@@ -1537,12 +2115,12 @@ exports.updateStatusPrivacy = catchAsync(async (req, res) => {
       $set: {
         statusPrivacy: {
           mode,
-          excludedIds: Array.isArray(excludedIds) ? excludedIds.filter(isValidId) : [],
-          includedIds: Array.isArray(includedIds) ? includedIds.filter(isValidId) : [],
+          excludedIds: Array.isArray(excludedIds) ? excludedIds.filter(isValidId).slice(0, 500) : [],
+          includedIds: Array.isArray(includedIds) ? includedIds.filter(isValidId).slice(0, 500) : [],
         },
       },
     },
-    { new: true }
+    { returnDocument: "after" }
   ).select("statusPrivacy");
   res.status(200).json({ status: "success", data: user.statusPrivacy });
 });
@@ -1578,10 +2156,26 @@ exports.getCallLinkByCode = catchAsync(async (req, res) => {
     active: true,
     $or: [{ expiresAt: { $gt: new Date() } }, { expiresAt: { $exists: false } }],
   })
-    .populate("creator", "_id firstName lastName avatar")
-    .populate("participants.user", "_id firstName lastName avatar");
+    .populate("creator", `_id firstName lastName avatar privacy friends blocked_users ${AUDIENCE_USER_SELECT}`)
+    .populate("participants.user", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
   if (!link) return res.status(404).json({ status: "error", message: "Call link not found or expired" });
-  res.status(200).json({ status: "success", data: link });
+  const viewerId = req.user._id;
+  const creatorId = String(link.creator?._id || link.creator || "");
+  const isBlocked =
+    (link.creator?.blocked_users || []).some((b) => String(b) === String(viewerId)) ||
+    (req.user.blocked_users || []).some((b) => String(b) === creatorId);
+  if (isBlocked) return res.status(403).json({ status: "error", message: "Not authorized to access this call link" });
+  const linkObj = link.toObject();
+  if (linkObj.creator) {
+    linkObj.creator = resolveMinimalUserForViewer(linkObj.creator, viewerId, { respectPrivacy: true });
+  }
+  if (Array.isArray(linkObj.participants)) {
+    linkObj.participants = linkObj.participants.map((p) => ({
+      ...p,
+      user: p.user ? resolveMinimalUserForViewer(p.user, viewerId, { respectPrivacy: true }) : p.user,
+    }));
+  }
+  res.status(200).json({ status: "success", data: linkObj });
 });
 
 exports.joinCallLink = catchAsync(async (req, res) => {
@@ -1596,21 +2190,32 @@ exports.joinCallLink = catchAsync(async (req, res) => {
   });
   if (!link) return res.status(404).json({ status: "error", message: "Call link not found or expired" });
   const uid = String(req.user._id);
-  if (!link.participants.some((p) => String(p.user) === uid)) {
-    link.participants.push({ user: req.user._id, joinedAt: new Date() });
-    await link.save();
-  }
-  res.status(200).json({ status: "success", data: link });
+  const creator = await User.findById(link.creator).select("blocked_users").lean();
+  const isBlocked =
+    (creator?.blocked_users || []).some((b) => String(b) === uid) ||
+    (req.user.blocked_users || []).some((b) => String(b) === String(link.creator));
+  if (isBlocked) return res.status(403).json({ status: "error", message: "Not authorized to join this call link" });
+
+  const updated = await CallLink.findOneAndUpdate(
+    { _id: link._id, "participants.user": { $ne: req.user._id }, "participants.50": { $exists: false } },
+    { $push: { participants: { user: req.user._id, joinedAt: new Date() } } },
+    { returnDocument: "after" }
+  );
+  res.status(200).json({ status: "success", data: updated || link });
 });
 
 exports.revokeCallLink = catchAsync(async (req, res) => {
   if (!isValidId(req.params.id)) {
     return res.status(400).json({ status: "error", message: "Invalid call link ID" });
   }
-  await CallLink.findOneAndUpdate(
-    { _id: req.params.id, creator: req.user._id },
-    { $set: { active: false } }
+  const revoked = await CallLink.findOneAndUpdate(
+    { _id: req.params.id, creator: req.user._id, active: true },
+    { $set: { active: false } },
+    { returnDocument: "after" }
   );
+  if (!revoked) {
+    return res.status(404).json({ status: "error", message: "Call link not found" });
+  }
   res.status(200).json({ status: "success", message: "Call link revoked" });
 });
 
@@ -1618,14 +2223,30 @@ exports.revokeCallLink = catchAsync(async (req, res) => {
 // CUSTOM STICKERS
 // ==========================================
 exports.getStickers = catchAsync(async (req, res) => {
-  const stickers = await CustomSticker.find({ owner: req.user._id }).sort({ createdAt: -1 }).limit(100);
+  const stickers = await CustomSticker.find({ owner: req.user._id }).sort({ createdAt: -1 }).limit(50);
   res.status(200).json({ status: "success", data: stickers });
 });
 
 exports.createSticker = catchAsync(async (req, res) => {
   const { name = "Custom Sticker", pack = "My Stickers", dataUrl } = req.body;
-  if (!dataUrl || typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) {
+  if (!dataUrl || typeof dataUrl !== "string" || !dataUrl.trim().toLowerCase().startsWith("data:image/")) {
     return res.status(400).json({ status: "error", message: "Valid image data URL required" });
+  }
+  const existingCount = await CustomSticker.countDocuments({ owner: req.user._id });
+  if (existingCount >= 50) {
+    return res.status(400).json({ status: "error", message: "Maximum of 50 custom stickers reached." });
+  }
+  const stickerMod = await enforceContentModeration({
+    userId: req.user._id,
+    surface: "sticker",
+    contentType: "image",
+    text: String(name || ""),
+    extraTexts: [String(pack || "")],
+    media: dataUrl,
+    skipBurstCheck: true,
+  });
+  if (!stickerMod.allowed) {
+    return res.status(400).json({ status: "error", code: "CONTENT_BLOCKED", category: stickerMod.category, message: stickerMod.reason });
   }
   const stored = await storeMediaPayload(dataUrl, {
     folder: "trackon/stickers",
@@ -1654,7 +2275,9 @@ exports.getPinnedMessages = catchAsync(async (req, res) => {
   if (!isValidId(req.params.id)) return res.status(400).json({ status: "error", message: "Invalid conversation ID" });
   const conv = await OneToOneMessage.findOne({ _id: req.params.id, participants: req.user._id }).lean();
   if (!conv) return res.status(404).json({ status: "error", message: "Conversation not found" });
-  const pinned = (conv.messages || []).filter((m) => m.pinned && !m.deleted);
+  const pinned = (conv.messages || [])
+    .filter((m) => m.pinned && !m.deleted && !(m.deleted_for || []).some((d) => String(d) === String(req.user._id)))
+    .map(decryptMessageForClient);
   res.status(200).json({ status: "success", data: pinned });
 });
 
@@ -1667,7 +2290,7 @@ exports.setConversationRetention = catchAsync(async (req, res) => {
   const conv = await OneToOneMessage.findOneAndUpdate(
     { _id: req.params.id, participants: req.user._id },
     { $set: { disappearingTimer: timer } },
-    { new: true }
+    { returnDocument: "after" }
   );
   if (!conv) return res.status(404).json({ status: "error", message: "Conversation not found" });
   const io = req.app.get("io");
@@ -1688,15 +2311,21 @@ exports.setConversationRetention = catchAsync(async (req, res) => {
 // falls back cleanly to built-in local heuristics / MyMemory HTTPS translate.
 // ==========================================
 async function callGeminiIfConfigured(prompt) {
-  const key = process.env.GEMINI_API_KEY;
+  const key = (process.env.GEMINI_API_KEY || "").trim();
   if (!key || typeof fetch !== "function") return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(key)}`,
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": key,
+        },
         body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+        signal: controller.signal,
       }
     );
     if (!resp.ok) return null;
@@ -1704,6 +2333,8 @@ async function callGeminiIfConfigured(prompt) {
     return json?.candidates?.[0]?.content?.parts?.[0]?.text || null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1744,7 +2375,7 @@ exports.getSmartReplies = catchAsync(async (req, res) => {
     suggestions = ["You're welcome! 😊", "Anytime! 👍", "Happy to help!"];
   } else if (/hi|hello|hey|sup/.test(lower)) {
     suggestions = ["Hey! How's it going? 👋", "Hi there! 😊", "Hey! What's up?"];
-  } else if (tone === "formal") {
+  } else if (safeTone === "formal") {
     suggestions = ["Understood, thank you.", "I will follow up shortly.", "That works well for me."];
   }
   res.status(200).json({ status: "success", provider: "built-in", data: suggestions });
@@ -1811,9 +2442,11 @@ exports.translateMessage = catchAsync(async (req, res) => {
   }
 
   if (typeof fetch === "function") {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clean.slice(0, 500))}&langpair=autodetect|${encodeURIComponent(lang)}`;
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal: controller.signal });
       if (resp.ok) {
         const json = await resp.json();
         const translated = json?.responseData?.translatedText;
@@ -1828,6 +2461,8 @@ exports.translateMessage = catchAsync(async (req, res) => {
       }
     } catch {
       // Fallback below
+    } finally {
+      clearTimeout(timer);
     }
   }
 

@@ -3,6 +3,10 @@ const User = require("../models/user");
 const OneToOneMessage = require("../models/OneToOneMessage");
 const AudioCall = require("../models/audioCall");
 const VideoCall = require("../models/videoCall");
+const {
+  AUDIENCE_USER_SELECT,
+  resolveProfileForViewer,
+} = require("./audienceProfile");
 
 const STALE_RING_TIMEOUT_MS = 45 * 1000;
 const STALE_ACCEPTED_TIMEOUT_MS = 6 * 60 * 60 * 1000;
@@ -118,7 +122,7 @@ async function recordCallHistoryToChat({ io, callDoc, callType }) {
     const claimed = await CallModel.findOneAndUpdate(
       { _id: callDoc._id, chatLogged: { $ne: true } },
       { $set: { chatLogged: true } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
 
     if (!claimed) {
@@ -150,8 +154,27 @@ async function recordCallHistoryToChat({ io, callDoc, callType }) {
       return alreadyInChat.toObject ? alreadyInChat.toObject() : alreadyInChat;
     }
 
-    // Restore chat if either participant had previously deleted it
-    if (Array.isArray(chat.deleted_for) && chat.deleted_for.length > 0) {
+    const fromIdStr = (claimed.from || p1).toString();
+    const toIdStr = (claimed.to || p2).toString();
+    const [fromUser, toUser] = await Promise.all([
+      mongoose.Types.ObjectId.isValid(fromIdStr)
+        ? User.findById(fromIdStr)
+            .select(`firstName lastName avatar status about links privacy friends blocked_users socket_id ${AUDIENCE_USER_SELECT}`)
+            .lean()
+        : null,
+      mongoose.Types.ObjectId.isValid(toIdStr)
+        ? User.findById(toIdStr)
+            .select(`firstName lastName avatar status about links privacy friends blocked_users socket_id ${AUDIENCE_USER_SELECT}`)
+            .lean()
+        : null,
+    ]);
+
+    const fromBlockedTo = Array.isArray(fromUser?.blocked_users) && fromUser.blocked_users.some((b) => String(b) === toIdStr);
+    const toBlockedFrom = Array.isArray(toUser?.blocked_users) && toUser.blocked_users.some((b) => String(b) === fromIdStr);
+    const isBlockedPair = Boolean(fromBlockedTo || toBlockedFrom);
+
+    // Restore chat only if neither participant has blocked the other
+    if (!isBlockedPair && Array.isArray(chat.deleted_for) && chat.deleted_for.length > 0) {
       chat.deleted_for = chat.deleted_for.filter(
         (uid) => uid.toString() !== p1 && uid.toString() !== p2
       );
@@ -164,55 +187,52 @@ async function recordCallHistoryToChat({ io, callDoc, callType }) {
     if (!newMessage) return null;
 
     chat.messages.push(newMessage);
-    await chat.save({ validateModifiedOnly: true });
+    try {
+      await chat.save({ validateModifiedOnly: true });
+    } catch (saveErr) {
+      await CallModel.updateOne({ _id: claimed._id }, { $set: { chatLogged: false } }).catch(() => {});
+      throw saveErr;
+    }
 
     const rawSaved = chat.messages[chat.messages.length - 1];
     const savedMsg = rawSaved?.toObject
       ? rawSaved.toObject()
       : JSON.parse(JSON.stringify(rawSaved));
 
-    const fromIdStr = (claimed.from || p1).toString();
-    const toIdStr = (claimed.to || p2).toString();
-    const [fromUser, toUser] = await Promise.all([
-      mongoose.Types.ObjectId.isValid(fromIdStr)
-        ? User.findById(fromIdStr)
-            .select("firstName lastName avatar status about links")
-            .lean()
-        : null,
-      mongoose.Types.ObjectId.isValid(toIdStr)
-        ? User.findById(toIdStr)
-            .select("firstName lastName avatar status about links")
-            .lean()
-        : null,
-    ]);
-
-    const senderInfo = {
-      _id: fromIdStr,
-      name:
-        `${fromUser?.firstName || ""} ${fromUser?.lastName || ""}`.trim() ||
-        "User",
-      avatar: fromUser?.avatar || "",
-    };
-
-    const participants = [
-      pickSafeParticipant(fromUser),
-      pickSafeParticipant(toUser),
-    ].filter(Boolean);
-
     const convIdStr = chat._id.toString();
-    const payload = {
-      conversation_id: convIdStr,
-      message: savedMsg,
-      sender: senderInfo,
-      participants,
-      snackBar: newMessage.text,
-    };
 
     if (io) {
       const targetIds = Array.from(new Set([p1, p2]));
+      const userDocsById = new Map();
+      if (fromUser) userDocsById.set(fromIdStr, fromUser);
+      if (toUser) userDocsById.set(toIdStr, toUser);
       for (const uid of targetIds) {
-        const userDoc = await User.findById(uid).select("socket_id").lean();
-        let emitter = io.to(uid);
+        const viewerFrom = fromUser
+          ? resolveProfileForViewer(fromUser, uid, { respectPrivacy: true })
+          : null;
+        const viewerTo = toUser
+          ? resolveProfileForViewer(toUser, uid, { respectPrivacy: true })
+          : null;
+        const senderInfo = {
+          _id: fromIdStr,
+          name:
+            `${viewerFrom?.firstName || ""} ${viewerFrom?.lastName || ""}`.trim() ||
+            "User",
+          avatar: viewerFrom?.avatar || "",
+        };
+        const participants = [
+          pickSafeParticipant(viewerFrom),
+          pickSafeParticipant(viewerTo),
+        ].filter(Boolean);
+        const payload = {
+          conversation_id: convIdStr,
+          message: savedMsg,
+          sender: senderInfo,
+          participants,
+          snackBar: newMessage.text,
+        };
+        const userDoc = userDocsById.get(uid);
+        let emitter = io.to(uid).to(`user_${uid}`);
         if (userDoc?.socket_id) {
           emitter = emitter.to(userDoc.socket_id);
         }
@@ -254,10 +274,16 @@ async function syncUnloggedCallsToChat({
         : null;
 
     if (!resolvedOtherId && chatId && mongoose.Types.ObjectId.isValid(chatId)) {
-      const chatDoc = await OneToOneMessage.findById(chatId)
+      const chatDoc = await OneToOneMessage.findOne({
+        _id: chatId,
+        participants: userObjId,
+      })
         .select("participants")
         .lean();
-      const other = chatDoc?.participants?.find(
+      if (!chatDoc) {
+        return 0;
+      }
+      const other = chatDoc.participants?.find(
         (p) => p && p.toString() !== userObjId.toString()
       );
       if (other) {
@@ -316,7 +342,8 @@ async function syncUnloggedCallsToChat({
               },
             },
           },
-        ]
+        ],
+        { updatePipeline: true }
       ).catch(() =>
         AudioCall.updateMany(
           {
@@ -356,7 +383,8 @@ async function syncUnloggedCallsToChat({
               },
             },
           },
-        ]
+        ],
+        { updatePipeline: true }
       ).catch(() =>
         VideoCall.updateMany(
           {
@@ -465,12 +493,13 @@ async function syncUnloggedCallsToChat({
       let needsChronologicalSort = false;
       let addedToChat = false;
 
+      const claimedCallIds = [];
       for (const { doc, callType } of items) {
         const CallModel = callType === "video" ? VideoCall : AudioCall;
         const claimed = await CallModel.findOneAndUpdate(
           { _id: doc._id, chatLogged: { $ne: true } },
           { $set: { chatLogged: true } },
-          { new: true }
+          { returnDocument: "after" }
         ).lean();
 
         if (!claimed) continue;
@@ -490,6 +519,7 @@ async function syncUnloggedCallsToChat({
         }
         chat.messages.push(msgObj);
         existingCallIds.add(callIdStr);
+        claimedCallIds.push({ id: claimed._id, CallModel });
         addedToChat = true;
         syncedCount += 1;
       }
@@ -502,7 +532,17 @@ async function syncUnloggedCallsToChat({
               new Date(b?.created_at || 0).getTime()
           );
         }
-        await chat.save({ validateModifiedOnly: true });
+        try {
+          await chat.save({ validateModifiedOnly: true });
+        } catch (saveErr) {
+          // Roll back chatLogged flags so calls are retried next sync
+          await Promise.all(
+            claimedCallIds.map(({ id, CallModel }) =>
+              CallModel.updateOne({ _id: id }, { $set: { chatLogged: false } }).catch(() => {})
+            )
+          );
+          throw saveErr;
+        }
       }
     }
 

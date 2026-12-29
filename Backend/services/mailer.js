@@ -44,6 +44,24 @@ const parseFromAddress = (rawFrom) => {
   };
 };
 
+const maskEmail = (email) => {
+  if (!email) return "";
+  const str = Array.isArray(email) ? email[0] : String(email);
+  const [local, domain] = str.split("@");
+  if (!domain) return "***";
+  return `${(local || "").slice(0, 2)}***@${domain}`;
+};
+
+async function fetchWithTimeout(url, options, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const getSmtpTransporters = () => {
   if (!nodemailer) return [];
 
@@ -65,6 +83,7 @@ const getSmtpTransporters = () => {
         host: smtpHost,
         port,
         secure,
+        ...(!secure && process.env.SMTP_ALLOW_INSECURE !== "true" ? { requireTLS: true } : {}),
         family: 4,
         auth: {
           user: smtpUser,
@@ -159,7 +178,7 @@ const sendResendMail = async ({ to, from, subject, html, text }) => {
     from ||
     "Trackon <onboarding@resend.dev>";
 
-  const res = await fetch("https://api.resend.com/emails", {
+  const res = await fetchWithTimeout("https://api.resend.com/emails", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -180,7 +199,7 @@ const sendResendMail = async ({ to, from, subject, html, text }) => {
     throw new Error(`Resend API error: ${errMsg}`);
   }
 
-  console.log("✅ Resend email sent to", to, "ID:", data?.id);
+  console.log("Resend email sent to", maskEmail(to), "ID:", data?.id);
   return { provider: "resend", messageId: data?.id };
 };
 
@@ -201,7 +220,7 @@ const sendBrevoMail = async ({ to, from, subject, html, text }) => {
     email: String(email).trim(),
   }));
 
-  const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+  const res = await fetchWithTimeout("https://api.brevo.com/v3/smtp/email", {
     method: "POST",
     headers: {
       "api-key": apiKey,
@@ -223,7 +242,7 @@ const sendBrevoMail = async ({ to, from, subject, html, text }) => {
     throw new Error(`Brevo API error: ${errMsg}`);
   }
 
-  console.log("✅ Brevo email sent to", to, "MessageId:", data?.messageId);
+  console.log("Brevo email sent to", maskEmail(to), "MessageId:", data?.messageId);
   return { provider: "brevo", messageId: data?.messageId };
 };
 
@@ -252,20 +271,19 @@ const sendSGMail = async ({ to, from, subject, html, text, attachments }) => {
 
   try {
     const response = await sgMail.send(msg);
-    console.log("✅ SendGrid email sent to", to, "Status:", response[0]?.statusCode);
+    console.log("SendGrid email sent to", maskEmail(to), "Status:", response[0]?.statusCode);
     return { provider: "sendgrid", statusCode: response[0]?.statusCode };
   } catch (error) {
-    const isCreditLimit =
-      error.response?.body?.errors?.some((e) =>
-        e.message?.toLowerCase().includes("maximum credits exceeded")
-      ) || error.code === 401;
+    const isCreditLimit = error.response?.body?.errors?.some((e) =>
+      e.message?.toLowerCase().includes("maximum credits exceeded")
+    );
 
     if (isCreditLimit) {
       console.warn(
-        "⚠️ SendGrid quota / credits exceeded (401). Falling back to alternate mail transport."
+        "SendGrid quota / credits exceeded. Falling back to alternate mail transport."
       );
     } else {
-      console.error("❌ SendGrid error:", error.code || error.message, error.response?.body || "");
+      console.error("SendGrid error:", error.code || error.message);
     }
     throw error;
   }
@@ -294,7 +312,7 @@ const sendSmtpMail = async ({ to, from, subject, html, text, attachments }) => {
         ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
       });
 
-      console.log(`✅ ${label} email sent to`, to, "MessageId:", info.messageId);
+      console.log(`${label} email sent to`, maskEmail(to), "MessageId:", info.messageId);
       return { provider: "smtp", transport: label, messageId: info.messageId };
     } catch (err) {
       lastSmtpError = err;
@@ -353,20 +371,35 @@ exports.sendEmail = async ({ to, from, sender, subject, html, attachments, text 
     }
   }
 
-  // 3. Try SMTP / Gmail App Password if configured
-  if (getSmtpTransporters().length > 0) {
+  // 3. Try SMTP / Gmail App Password if configured (reuse list once)
+  const smtpTransporters = getSmtpTransporters();
+  if (smtpTransporters.length > 0) {
     try {
-      return await sendSmtpMail({
-        to,
-        from: resolvedFrom,
-        subject,
-        html,
-        text,
-        attachments,
-      });
+      const fromEmail = getDefaultFrom(
+        process.env.SMTP_FROM || process.env.GMAIL_USER || process.env.EMAIL_USER || resolvedFrom
+      );
+      let lastSmtpError = null;
+      for (const { label, transporter } of smtpTransporters) {
+        try {
+          const info = await transporter.sendMail({
+            from: fromEmail,
+            to,
+            subject,
+            html,
+            ...(text ? { text } : {}),
+            ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
+          });
+          console.log(`${label} email sent to`, maskEmail(to), "MessageId:", info.messageId);
+          return { provider: "smtp", transport: label, messageId: info.messageId };
+        } catch (err) {
+          lastSmtpError = err;
+          console.error(`${label} failed:`, err.message);
+        }
+      }
+      throw lastSmtpError || new Error("SMTP email delivery failed");
     } catch (err) {
       lastError = err;
-      console.error("❌ SMTP transport failed:", err.message);
+      console.error("SMTP transport failed:", err.message);
     }
   }
 
@@ -386,10 +419,10 @@ exports.sendEmail = async ({ to, from, sender, subject, html, attachments, text 
     }
   }
 
-  // 5. In non-production / development, provide Ethereal web preview or console fallback
+  // 5. Strict explicit development mode ONLY (never fail-open on unset NODE_ENV / staging!)
   const isDev =
-    process.env.NODE_ENV !== "production" ||
-    process.env.ALLOW_DEV_MAIL_FALLBACK === "true";
+    process.env.NODE_ENV === "development" &&
+    process.env.ALLOW_DEV_MAIL_FALLBACK !== "false";
 
   if (isDev) {
     try {
@@ -405,12 +438,8 @@ exports.sendEmail = async ({ to, from, sender, subject, html, attachments, text 
         });
 
         const previewUrl = nodemailer.getTestMessageUrl(info);
-        console.log("====================================================");
-        console.log("📬 EMAIL DISPATCHED (DEVELOPMENT ETHEREAL PREVIEW)");
-        console.log("To:", to);
-        console.log("Subject:", subject);
-        if (previewUrl) console.log("🔗 Web Preview URL:", previewUrl);
-        console.log("====================================================");
+        console.log("EMAIL DISPATCHED (DEVELOPMENT ETHEREAL PREVIEW) to:", maskEmail(to), "Subject:", subject);
+        if (previewUrl) console.log("Preview URL:", previewUrl);
 
         return {
           provider: "ethereal",
@@ -420,14 +449,11 @@ exports.sendEmail = async ({ to, from, sender, subject, html, attachments, text 
         };
       }
     } catch (etherealErr) {
-      console.warn("⚠️ Ethereal delivery error:", etherealErr.message);
+      cachedEtherealTransporter = null;
+      console.warn("Ethereal delivery error:", etherealErr.message);
     }
 
-    console.log("====================================================");
-    console.log("📬 EMAIL DISPATCH (CONSOLE LOCAL FALLBACK)");
-    console.log("To:", to);
-    console.log("Subject:", subject);
-    console.log("====================================================");
+    console.log("EMAIL DISPATCH (CONSOLE LOCAL FALLBACK) to:", maskEmail(to), "Subject:", subject);
     return {
       provider: "console",
       simulated: true,
@@ -435,10 +461,9 @@ exports.sendEmail = async ({ to, from, sender, subject, html, attachments, text 
   }
 
   // 6. Strict production error when all mail providers fail
-  const isSendGridCreditError =
-    lastError?.response?.body?.errors?.some((e) =>
-      e.message?.toLowerCase().includes("maximum credits exceeded")
-    ) || lastError?.code === 401;
+  const isSendGridCreditError = lastError?.response?.body?.errors?.some((e) =>
+    e.message?.toLowerCase().includes("maximum credits exceeded")
+  );
 
   if (isSendGridCreditError) {
     throw new Error(

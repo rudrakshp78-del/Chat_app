@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 
 const {
+  getAuthCapabilities,
   register,
   sendOTP,
   resendOTP,
@@ -22,6 +23,7 @@ const {
   authorizePairing,
 } = require("../controllers/devicePair");
 
+router.get("/capabilities", getAuthCapabilities);
 router.post("/register", register, sendOTP);
 router.post("/send-otp", sendOTP);
 router.post("/resend-otp", resendOTP);

@@ -97,11 +97,35 @@ const statusSchema = new mongoose.Schema(
         },
       },
     ],
-    // Status expiration: 24 hours from creation; null for saved Highlights so TTL does not delete them
+    // Status expiration: 24 hours from publish; null for Highlights or Scheduled statuses so TTL does not delete them
     expiresAt: {
       type: Date,
       default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
       index: { expires: "1s" }, // MongoDB TTL index skips null/missing values
+    },
+    publishStatus: {
+      type: String,
+      enum: ["published", "scheduled", "publishing"],
+      default: "published",
+      index: true,
+    },
+    scheduledAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
+    publishedAt: {
+      type: Date,
+      default: null,
+    },
+    publishingStartedAt: {
+      type: Date,
+      default: null,
+    },
+    timezone: {
+      type: String,
+      default: "UTC",
+      maxlength: 64,
     },
     createdAt: {
       type: Date,
@@ -113,9 +137,17 @@ const statusSchema = new mongoose.Schema(
   }
 );
 
-// Compound indexes for fast friend feed & highlights queries
+// Compound indexes for fast friend feed, highlights & scheduled publisher queries
 statusSchema.index({ author: 1, expiresAt: 1, createdAt: -1 });
 statusSchema.index({ author: 1, isHighlight: 1, createdAt: -1 });
+statusSchema.index({ publishStatus: 1, scheduledAt: 1 });
+statusSchema.index({ author: 1, publishStatus: 1, scheduledAt: 1 });
+
+const { attachModerationDbGuard } = require("../utils/moderationService");
+attachModerationDbGuard(statusSchema, {
+  fields: ["content", "highlightTitle"],
+  surface: "db_guard",
+});
 
 const Status = mongoose.model("Status", statusSchema);
 

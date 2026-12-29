@@ -39,6 +39,9 @@ const groupMessageSchema = new mongoose.Schema(
       default: "Text",
     },
     text: { type: String, default: "" },
+    textHash: { type: String, default: "" },
+    hashAlgorithm: { type: String, default: "" },
+    atRestEncrypted: { type: Boolean, default: false },
     file: { type: String, default: "" },
     fileName: { type: String, default: "" },
     duration: { type: Number, default: 0 },
@@ -82,16 +85,26 @@ const groupMessageSchema = new mongoose.Schema(
     viewOnce: { type: Boolean, default: false },
     viewedBy: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
     expiresAt: { type: Date, default: null },
-    scheduledMessageId: { type: String, default: "" },
+    scheduledMessageId: { type: String, default: undefined },
   },
   { timestamps: true }
 );
 
 groupMessageSchema.index({ group: 1, createdAt: -1 });
 groupMessageSchema.index({ group: 1, pinned: 1 });
-groupMessageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, sparse: true });
+groupMessageSchema.index({ expiresAt: 1 }, { sparse: true });
 groupMessageSchema.index({ sender: 1, createdAt: -1 });
-groupMessageSchema.index({ text: "text", fileName: "text" });
+groupMessageSchema.index({ fileName: "text" });
 groupMessageSchema.index({ scheduledMessageId: 1 }, { sparse: true });
+
+const { attachModerationDbGuard } = require("../utils/moderationService");
+attachModerationDbGuard(groupMessageSchema, {
+  fields: ["text", "fileName", "transcript"],
+  surface: "db_guard",
+});
+const { attachMessageCryptoHooks } = require("../utils/messageCrypto");
+attachMessageCryptoHooks(groupMessageSchema, {
+  fields: ["text"],
+});
 
 module.exports = mongoose.model("GroupMessage", groupMessageSchema);

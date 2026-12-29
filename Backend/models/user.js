@@ -6,26 +6,34 @@ const userSchema = new mongoose.Schema({
   firstName: {
     type: String,
     required: [true, "First Name is required"],
+    trim: true,
+    maxlength: 60,
   },
   lastName: {
     type: String,
     required: [true, "Last Name is required"],
+    trim: true,
+    maxlength: 60,
   },
   about: {
     type: String,
+    maxlength: 300,
   },
   avatar: {
     type: String,
+    maxlength: 3500000,
   },
   links: [
     {
       title: {
         type: String,
         default: "",
+        maxlength: 60,
       },
       url: {
         type: String,
         default: "",
+        maxlength: 500,
       },
     },
   ],
@@ -91,6 +99,30 @@ const userSchema = new mongoose.Schema({
     select: false,
   },
   verified: {
+    type: Boolean,
+    default: false,
+  },
+  isTestAccount: {
+    type: Boolean,
+    default: false,
+  },
+  hiddenFromExplore: {
+    type: Boolean,
+    default: false,
+  },
+  moderationStrikes: {
+    type: Number,
+    default: 0,
+  },
+  moderationLastStrikeAt: {
+    type: Date,
+    default: null,
+  },
+  moderationRestrictedUntil: {
+    type: Date,
+    default: null,
+  },
+  moderationBanned: {
     type: Boolean,
     default: false,
   },
@@ -179,6 +211,10 @@ const userSchema = new mongoose.Schema({
         type: String,
         required: true,
       },
+      sessionId: {
+        type: String,
+        default: "",
+      },
       deviceName: {
         type: String,
         default: "Web Browser",
@@ -259,6 +295,16 @@ const userSchema = new mongoose.Schema({
       select: false,
       default: "",
     },
+    pinFailedAttempts: {
+      type: Number,
+      select: false,
+      default: 0,
+    },
+    pinLockUntil: {
+      type: Date,
+      select: false,
+      default: null,
+    },
     appLockTimeout: {
       type: String,
       default: "15 minutes",
@@ -312,6 +358,82 @@ const userSchema = new mongoose.Schema({
     excludedIds: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
     includedIds: [{ type: mongoose.Schema.ObjectId, ref: "User" }],
   },
+  audienceProfilesEnabled: {
+    type: Boolean,
+    default: false,
+  },
+  audienceProfiles: [
+    {
+      key: {
+        type: String,
+        required: true,
+        trim: true,
+        maxlength: 32,
+      },
+      label: {
+        type: String,
+        required: true,
+        trim: true,
+        maxlength: 40,
+      },
+      enabled: {
+        type: Boolean,
+        default: false,
+      },
+      firstName: {
+        type: String,
+        trim: true,
+        maxlength: 50,
+        default: "",
+      },
+      lastName: {
+        type: String,
+        trim: true,
+        maxlength: 50,
+        default: "",
+      },
+      about: {
+        type: String,
+        trim: true,
+        maxlength: 200,
+        default: "",
+      },
+      avatar: {
+        type: String,
+        default: "",
+      },
+      useCustomAvatar: {
+        type: Boolean,
+        default: false,
+      },
+      useCustomLinks: {
+        type: Boolean,
+        default: false,
+      },
+      links: [
+        {
+          title: {
+            type: String,
+            default: "",
+          },
+          url: {
+            type: String,
+            default: "",
+          },
+        },
+      ],
+      memberIds: [
+        {
+          type: mongoose.Schema.ObjectId,
+          ref: "User",
+        },
+      ],
+      updatedAt: {
+        type: Date,
+        default: Date.now,
+      },
+    },
+  ],
 });
 
 userSchema.pre("save", async function () {
@@ -383,19 +505,37 @@ userSchema.methods.toJSON = function () {
   delete obj.passwordResetExpires;
   delete obj.activeSessions;
   delete obj.socket_id;
+  delete obj.audienceProfiles;
+  delete obj.audienceProfilesEnabled;
+  delete obj.isTestAccount;
+  delete obj.hiddenFromExplore;
+  delete obj.moderationStrikes;
+  delete obj.moderationLastStrikeAt;
+  delete obj.moderationRestrictedUntil;
+  delete obj.moderationBanned;
   if (Array.isArray(obj.e2eeDevices)) {
     obj.e2eeDevices = obj.e2eeDevices.filter((d) => !d.revoked);
   }
   if (obj.security) {
     delete obj.security.twoStepPinHash;
+    delete obj.security.pinFailedAttempts;
+    delete obj.security.pinLockUntil;
     delete obj.security.tokenVersion;
   }
   return obj;
 };
 
 userSchema.index({ verified: 1 });
-userSchema.index({ email: 1 }, { sparse: true });
-userSchema.index({ phone: 1 }, { sparse: true });
+userSchema.index({ verified: 1, isTestAccount: 1, hiddenFromExplore: 1 });
+userSchema.index({ blocked_users: 1 });
+userSchema.index(
+  { email: 1 },
+  { unique: true, partialFilterExpression: { email: { $type: "string" } } }
+);
+userSchema.index(
+  { phone: 1 },
+  { unique: true, partialFilterExpression: { phone: { $type: "string" } } }
+);
 userSchema.index({ passwordResetToken: 1 }, { sparse: true });
 userSchema.index({ socket_id: 1 }, { sparse: true });
 
@@ -405,5 +545,5 @@ userSchema.pre("validate", function () {
   }
 });
 
-const User = new mongoose.model("User", userSchema);
+const User = mongoose.model("User", userSchema);
 module.exports = User;

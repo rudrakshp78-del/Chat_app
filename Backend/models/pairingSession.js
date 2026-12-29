@@ -5,7 +5,11 @@ const pairingSessionSchema = new mongoose.Schema({
     type: String,
     required: true,
     unique: true,
-    index: true,
+  },
+  pollSecretHash: {
+    type: String,
+    default: "",
+    select: false,
   },
   code: {
     type: String,

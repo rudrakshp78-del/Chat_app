@@ -83,5 +83,11 @@ const groupSchema = new mongoose.Schema(
 groupSchema.index({ members: 1, updatedAt: -1 });
 groupSchema.index({ createdBy: 1, updatedAt: -1 });
 
+const { attachModerationDbGuard } = require("../utils/moderationService");
+attachModerationDbGuard(groupSchema, {
+  fields: ["name", "description"],
+  surface: "db_guard",
+});
+
 const Group = mongoose.model("Group", groupSchema);
 module.exports = Group;

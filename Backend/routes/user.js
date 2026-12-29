@@ -177,4 +177,35 @@ router.delete(
   userController.deleteGroup
 );
 
+// Audience Profiles (optional per-group profile customization: Family / Friends / Boss-Teacher / Custom)
+router.get(
+  "/audience-profiles",
+  authController.protect,
+  userController.getAudienceProfiles
+);
+
+router.patch(
+  "/audience-profiles/toggle",
+  authController.protect,
+  userController.toggleAudienceProfiles
+);
+
+router.post(
+  "/audience-profiles/assign",
+  authController.protect,
+  userController.assignContactToAudienceCircle
+);
+
+router.put(
+  "/audience-profiles/:key",
+  authController.protect,
+  userController.upsertAudienceProfileCircle
+);
+
+router.delete(
+  "/audience-profiles/:key",
+  authController.protect,
+  userController.deleteAudienceProfileCircle
+);
+
 module.exports = router;

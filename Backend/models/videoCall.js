@@ -39,10 +39,10 @@ const videoCallSchema = new mongoose.Schema({
   },
 });
 
-videoCallSchema.index({ participants: 1, startedAt: -1 });
+videoCallSchema.index({ participants: 1, status: 1, startedAt: -1 });
 videoCallSchema.index({ chatLogged: 1, status: 1, startedAt: -1 });
 videoCallSchema.index({ to: 1, status: 1, startedAt: -1 });
 videoCallSchema.index({ from: 1, startedAt: -1 });
 
-const VideoCall = new mongoose.model("VideoCall", videoCallSchema);
+const VideoCall = mongoose.model("VideoCall", videoCallSchema);
 module.exports = VideoCall;
