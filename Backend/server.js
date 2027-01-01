@@ -694,6 +694,7 @@ async function startServer() {
             deliverPendingIncomingCalls(socket, uidStr).catch((err) =>
               console.warn("deliverPendingIncomingCalls error:", err?.message || err)
             );
+            registerFeatureHandlers.deliverPendingGroupCalls?.(socket, uidStr).catch(() => {});
           }
         }
 
@@ -711,12 +712,14 @@ async function startServer() {
               if (clientType === "background") {
                 console.log(`Background service registered for user: ${uid}`);
                 deliverPendingIncomingCalls(socket, uid).catch(() => {});
+                registerFeatureHandlers.deliverPendingGroupCalls?.(socket, uid).catch(() => {});
                 deliverPendingNotifications(socket, uid).catch(() => {});
                 return;
               }
 
               if (initializedUserId === uid) {
                 deliverPendingIncomingCalls(socket, uid).catch(() => {});
+                registerFeatureHandlers.deliverPendingGroupCalls?.(socket, uid).catch(() => {});
                 return;
               }
               initializedUserId = uid;
@@ -731,6 +734,7 @@ async function startServer() {
                 })
                 .catch((e) => console.error("user_connected update error:", e));
               deliverPendingIncomingCalls(socket, uid).catch(() => {});
+              registerFeatureHandlers.deliverPendingGroupCalls?.(socket, uid).catch(() => {});
               console.log(`User connected and joined room: ${uid}`);
             }
           } catch (e) {
@@ -747,6 +751,7 @@ async function startServer() {
             socket.join(`user_${uid}`);
             console.log(`Native background client registered for alerts: ${uid}`);
             deliverPendingIncomingCalls(socket, uid).catch(() => {});
+            registerFeatureHandlers.deliverPendingGroupCalls?.(socket, uid).catch(() => {});
             deliverPendingNotifications(socket, uid).catch(() => {});
           }
         });

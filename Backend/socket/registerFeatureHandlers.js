@@ -71,7 +71,7 @@ function scheduleEmptyGroupCallCleanup(io, groupId, call) {
     const current = activeGroupCalls.get(groupId);
     if (current === call && current.peers.size === 0) {
       activeGroupCalls.delete(groupId);
-      const endedPayload = { groupId, roomId: current.roomId };
+      const endedPayload = { groupId, roomId: current.roomId, startedAt: current.startedAt };
       io.to(`group_${groupId}`).emit("group_call_ended", endedPayload);
       if (Array.isArray(current.memberIds) && current.memberIds.length > 0) {
         emitToUserRooms(io, current.memberIds, "group_call_ended", endedPayload);
@@ -122,7 +122,7 @@ function removePeerFromGroupCall(io, socket, groupId) {
   if (call.peers.size === 0) {
     clearEmptyGroupCallTimer(call);
     activeGroupCalls.delete(gid);
-    const endedPayload = { groupId: gid, roomId: call.roomId };
+    const endedPayload = { groupId: gid, roomId: call.roomId, startedAt: call.startedAt };
     io.to(`group_${gid}`).emit("group_call_ended", endedPayload);
     if (Array.isArray(call.memberIds) && call.memberIds.length > 0) {
       emitToUserRooms(io, call.memberIds, "group_call_ended", endedPayload);
@@ -184,7 +184,35 @@ async function loadGroupIfMember(groupId, userId) {
   return isMember ? group : null;
 }
 
-module.exports = function registerFeatureHandlers(io, socket) {
+function deliverPendingGroupCalls(socket, uidStr) {
+  if (!socket || !uidStr) return Promise.resolve();
+  const uid = String(uidStr);
+  const now = Date.now();
+  for (const gid of Array.from(activeGroupCalls.keys())) {
+    const call = getFreshGroupCall(gid);
+    if (!call || !call.notified) continue;
+    if (now - (call.createdAtMs || 0) >= 38 * 1000) continue;
+    if (!Array.isArray(call.memberIds) || !call.memberIds.includes(uid)) continue;
+    if (call.startedBy === uid) continue;
+    if (call.declinedBy && call.declinedBy.has(uid)) continue;
+    const alreadyJoined = Array.from(call.peers.values()).some((p) => p.userId === uid);
+    if (alreadyJoined) continue;
+    socket.emit("group_call_incoming", {
+      groupId: call.groupId,
+      groupName: call.groupName,
+      groupAvatar: call.groupAvatar || "",
+      callType: call.callType,
+      roomId: call.roomId,
+      startedBy: call.startedBy,
+      starterName: call.starterName,
+      startedAt: call.startedAt,
+      participantCount: call.peers.size,
+    });
+  }
+  return Promise.resolve();
+}
+
+function registerFeatureHandlers(io, socket) {
   const getUserId = () => String(socket.user_id || "");
   const initialUid = getUserId();
   if (initialUid) {
@@ -1269,6 +1297,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
       );
       const requestedType = data?.callType === "video" ? "video" : "audio";
 
+      const safeGroupAvatar = sanitizeCallAvatar(group.avatar);
       let call = getFreshGroupCall(groupId);
       const isNewCall = !call;
       if (!call) {
@@ -1276,6 +1305,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
           groupId,
           roomId: `grp_${groupId}`,
           groupName: group.name || "Group Call",
+          groupAvatar: safeGroupAvatar,
           callType: requestedType,
           startedBy: userId,
           starterName,
@@ -1284,11 +1314,13 @@ module.exports = function registerFeatureHandlers(io, socket) {
           notified: false,
           emptyCleanupTimer: null,
           memberIds,
+          declinedBy: new Set(),
           peers: new Map(),
         };
         activeGroupCalls.set(groupId, call);
       } else {
         call.groupName = group.name || call.groupName;
+        call.groupAvatar = safeGroupAvatar || call.groupAvatar || "";
         call.memberIds = memberIds;
       }
 
@@ -1299,7 +1331,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
       const payload = {
         groupId,
         groupName: call.groupName,
-        groupAvatar: sanitizeCallAvatar(group.avatar),
+        groupAvatar: call.groupAvatar || "",
         callType: call.callType,
         roomId: call.roomId,
         startedBy: call.startedBy,
@@ -1384,6 +1416,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
           groupId,
           roomId: `grp_${groupId}`,
           groupName: group.name || "Group Call",
+          groupAvatar: sanitizeCallAvatar(group.avatar),
           callType: data?.callType === "video" ? "video" : "audio",
           startedBy: userId,
           starterName: myName,
@@ -1392,6 +1425,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
           notified: false,
           emptyCleanupTimer: null,
           memberIds,
+          declinedBy: new Set(),
           peers: new Map(),
         };
         activeGroupCalls.set(groupId, call);
@@ -1510,6 +1544,17 @@ module.exports = function registerFeatureHandlers(io, socket) {
     // Declining only dismisses it for this user; the group call continues for everyone else.
     const groupId = String(data?.groupId || "").trim();
     if (!isValidId(groupId)) return;
+    const call = activeGroupCalls.get(groupId);
+    const uid = getUserId();
+    if (call && uid) {
+      call.declinedBy = call.declinedBy || new Set();
+      call.declinedBy.add(uid);
+      // Dismiss any duplicate ringing notification on this user's other open devices/sockets
+      emitToUserRooms(io, [uid], "group_call_declined_sync", {
+        groupId,
+        startedAt: call.startedAt,
+      });
+    }
     socket.emit("group_call_declined_ack", { groupId });
   });
 
@@ -1997,4 +2042,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
       console.error("audio_conference_leave error:", err?.message || err);
     }
   });
-};
+}
+
+registerFeatureHandlers.deliverPendingGroupCalls = deliverPendingGroupCalls;
+module.exports = registerFeatureHandlers;
