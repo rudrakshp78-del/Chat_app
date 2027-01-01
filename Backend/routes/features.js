@@ -68,6 +68,7 @@ router.get("/call-links", authController.protect, features.getCallLinks);
 router.post("/call-links", authController.protect, features.createCallLink);
 router.get("/call-links/:code", authController.protect, features.getCallLinkByCode);
 router.post("/call-links/:code/join", authController.protect, features.joinCallLink);
+router.post("/call-links/:code/leave", authController.protect, features.leaveCallLink);
 router.delete("/call-links/:id", authController.protect, features.revokeCallLink);
 
 // Custom Stickers

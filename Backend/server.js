@@ -2097,7 +2097,7 @@ async function startServer() {
                 if (typeof callback === "function") {
                   callback({
                     status: "error",
-                    message: "You can only delete your own sent messages for everyone.",
+                    message: "You can only unsend your own messages.",
                   });
                 }
                 return;
@@ -2605,6 +2605,30 @@ async function startServer() {
               answer: data.answer,
               candidate: data.candidate,
               muted: typeof data.muted === "boolean" ? data.muted : undefined,
+              onHold: typeof data.onHold === "boolean" ? data.onHold : undefined,
+              mediaState:
+                data.mediaState && typeof data.mediaState === "object"
+                  ? {
+                      ...(typeof data.mediaState.isMuted === "boolean"
+                        ? { isMuted: data.mediaState.isMuted }
+                        : {}),
+                      ...(typeof data.mediaState.onHold === "boolean"
+                        ? { onHold: data.mediaState.onHold }
+                        : {}),
+                      ...(typeof data.mediaState.isVideoOff === "boolean"
+                        ? { isVideoOff: data.mediaState.isVideoOff }
+                        : {}),
+                      ...(typeof data.mediaState.isPaused === "boolean"
+                        ? { isPaused: data.mediaState.isPaused }
+                        : {}),
+                      ...(typeof data.mediaState.filter === "string"
+                        ? { filter: data.mediaState.filter.replace(/[^a-z0-9_-]/gi, "").slice(0, 32) }
+                        : {}),
+                      ...(typeof data.mediaState.filterAppliedInStream === "boolean"
+                        ? { filterAppliedInStream: data.mediaState.filterAppliedInStream }
+                        : {}),
+                    }
+                  : undefined,
               videoEnabled: typeof data.videoEnabled === "boolean" ? data.videoEnabled : undefined,
               screenSharing: typeof data.screenSharing === "boolean" ? data.screenSharing : undefined,
               callType: data.callType === "video" ? "video" : data.callType === "audio" ? "audio" : undefined,

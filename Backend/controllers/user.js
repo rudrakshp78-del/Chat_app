@@ -93,6 +93,12 @@ exports.updateMe = async (req, res, next) => {
         .filter(Boolean);
     }
 
+    const rawUserAvatar =
+      typeof filteredBody.avatar === "string" ? filteredBody.avatar.trim() : "";
+    const isLegacySvgUserAvatar = /^data:image\/svg\+xml\b/i.test(rawUserAvatar);
+    if (isLegacySvgUserAvatar) {
+      delete filteredBody.avatar;
+    }
     const avatarIsDataImg =
       typeof filteredBody.avatar === "string" &&
       filteredBody.avatar.trim().toLowerCase().startsWith("data:image/");
@@ -1236,12 +1242,17 @@ function formatGroupForClient(doc) {
     _id: id,
     id,
     name: doc.name,
+    description: doc.description || "",
     img: doc.avatar || "",
     avatar: doc.avatar || "",
     msg,
     members: Array.isArray(doc.members) ? doc.members.map((m) => (m?._id || m).toString()) : [],
+    admins: Array.isArray(doc.admins) ? doc.admins.map((a) => (a?._id || a).toString()) : [],
     memberNames,
     createdBy: doc.createdBy?._id?.toString?.() || doc.createdBy?.toString?.() || "",
+    onlyAdminsCanMessage: Boolean(doc.onlyAdminsCanMessage),
+    disappearingTimer: doc.disappearingTimer || "Off",
+    lastMessageAt: doc.lastMessageAt || ts,
     time: new Date(ts).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
@@ -1259,7 +1270,7 @@ exports.getGroups = async (req, res, next) => {
     const groups = await Group.find({
       $or: [{ createdBy: uid }, { members: uid }],
     })
-      .sort({ updatedAt: -1 })
+      .sort({ lastMessageAt: -1, updatedAt: -1 })
       .lean();
 
     res.status(200).json({
@@ -1285,10 +1296,15 @@ exports.createGroup = async (req, res, next) => {
       return res.status(400).json({ status: "error", message: "Group title cannot exceed 64 characters" });
     }
 
-    const grpAvatarIsData =
-      typeof req.body?.avatar === "string" &&
-      req.body.avatar.trim().toLowerCase().startsWith("data:image/");
-    if (grpAvatarIsData && req.body.avatar.trim().length > 2800000) {
+    // Ignore legacy/default SVG data-URL placeholders so clients sending the default silhouette
+    // are never stored, blocked as unsafe_media, or struck by moderation.
+    const rawGroupAvatar =
+      typeof req.body?.avatar === "string" ? req.body.avatar.trim() : "";
+    const effectiveGroupAvatar = /^data:image\/svg\+xml\b/i.test(rawGroupAvatar)
+      ? ""
+      : rawGroupAvatar;
+    const grpAvatarIsData = effectiveGroupAvatar.toLowerCase().startsWith("data:image/");
+    if (grpAvatarIsData && effectiveGroupAvatar.length > 2800000) {
       return res.status(400).json({ status: "error", message: "Group avatar exceeds 2 MB limit." });
     }
     const grpCreateMod = await enforceContentModeration({
@@ -1296,7 +1312,7 @@ exports.createGroup = async (req, res, next) => {
       surface: "group_profile",
       contentType: grpAvatarIsData ? "mixed" : "text",
       text: name,
-      media: grpAvatarIsData ? req.body.avatar.trim() : "",
+      media: grpAvatarIsData ? effectiveGroupAvatar : "",
       skipBurstCheck: true,
     });
     if (!grpCreateMod.allowed) {
@@ -1315,7 +1331,7 @@ exports.createGroup = async (req, res, next) => {
           .map(extractIdString)
           .filter((mid) => mid && mid !== uidStr && mongoose.Types.ObjectId.isValid(mid))
       )
-    );
+    ).slice(0, 255);
 
     const creatorFriendsSet = new Set((req.user?.friends || []).map((f) => String(f?._id || f)));
     const creatorBlockedSet = new Set((req.user?.blocked_users || []).map(String));
@@ -1348,12 +1364,18 @@ exports.createGroup = async (req, res, next) => {
     }
 
     const memberNames = Array.from(new Set(verifiedMemberNames));
-    const safeAvatar =
-      typeof req.body?.avatar === "string" &&
-      (isSafeHttpUrl(req.body.avatar) ||
-        /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(req.body.avatar))
-        ? req.body.avatar
-        : "";
+    let safeAvatar = "";
+    if (effectiveGroupAvatar) {
+      const av = effectiveGroupAvatar;
+      if (isSafeHttpUrl(av) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(av)) {
+        const storedAv = await storeMediaPayload(av, {
+          folder: "trackon/groups",
+          resourceType: "image",
+          imageOnly: true,
+        });
+        safeAvatar = storedAv.url;
+      }
+    }
 
     const lastMessage =
       memberNames.length > 0 ? `Members: ${memberNames.join(", ")}` : "Group created";
@@ -1366,7 +1388,7 @@ exports.createGroup = async (req, res, next) => {
       members: Array.from(memberIdSet),
       memberNames,
       lastMessage,
-      inviteCode: require("crypto").randomBytes(6).toString("hex"),
+      inviteCode: require("crypto").randomBytes(12).toString("hex"),
       inviteEnabled: true,
       lastMessageAt: new Date(),
     });
@@ -1462,6 +1484,11 @@ exports.deleteGroup = async (req, res, next) => {
         io.in(uidStr).socketsLeave(`group_${groupId}`);
         io.in(`user_${uidStr}`).socketsLeave(`group_${groupId}`);
         emitToUser(io, uidStr, "groups_updated", { deletedId: groupId }).catch(() => {});
+        const updated = await Group.findById(groupId).lean();
+        if (updated) {
+          delete updated.inviteCode;
+          io.to(`group_${groupId}`).emit("group_updated", updated);
+        }
       }
     }
 
@@ -1731,6 +1758,9 @@ exports.upsertAudienceProfileCircle = async (req, res, next) => {
           : []
       )
       .filter(Boolean);
+    if (nextCircle.avatar && /^data:image\/svg\+xml\b/i.test(nextCircle.avatar.trim())) {
+      nextCircle.avatar = "";
+    }
     const circleImgData =
       nextCircle.avatar && nextCircle.avatar.trim().toLowerCase().startsWith("data:image/")
         ? nextCircle.avatar.trim()

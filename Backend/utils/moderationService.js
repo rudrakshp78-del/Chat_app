@@ -27,6 +27,11 @@ const COOLDOWN_STRIKE_THRESHOLD = 5;
 const COOLDOWN_DURATION_MS = 24 * 60 * 60 * 1000;
 const BAN_STRIKE_THRESHOLD = 10;
 
+// Non-strike signals: still blocked in real time, but never restrict/ban a user's account
+// (prevents false lockouts from client placeholder SVGs, corrupt/unsupported files, noisy EXIF/metadata bytes, or bursts).
+const NON_STRIKE_PROVIDERS = ["spam_burst", "db_restriction", "local_metadata"];
+const NON_STRIKE_CATEGORIES = ["unsafe_media"];
+
 // Periodically prune stale in-memory burst records so RAM stays flat
 const cleanupTimer = setInterval(() => {
   const cutoff = Date.now() - 60 * 1000;
@@ -170,7 +175,12 @@ async function recordIncidentAndApplyStrike({
       );
     }
 
-    if (userId && mongoose.Types.ObjectId.isValid(String(userId)) && provider !== "spam_burst" && provider !== "db_restriction") {
+    if (
+      userId &&
+      mongoose.Types.ObjectId.isValid(String(userId)) &&
+      !NON_STRIKE_PROVIDERS.includes(provider) &&
+      !NON_STRIKE_CATEGORIES.includes(category)
+    ) {
       const User = await getUserModel();
       if (category === "csam") {
         // Zero-tolerance immediate account suspension on confirmed CSAM block + revoke sessions
@@ -191,7 +201,8 @@ async function recordIncidentAndApplyStrike({
         const recentSevereCount = await ModerationIncident.countDocuments({
           user: userId,
           severity: { $in: ["high", "critical"] },
-          provider: { $nin: ["spam_burst", "db_restriction"] },
+          provider: { $nin: NON_STRIKE_PROVIDERS },
+          category: { $nin: NON_STRIKE_CATEGORIES },
           createdAt: { $gte: since },
         });
         const totalAfter = recentSevereCount + 1;

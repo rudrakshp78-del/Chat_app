@@ -524,7 +524,7 @@ function inspectMediaBuffer(dataUrl) {
       result: {
         allowed: false,
         category: "unsafe_media",
-        severity: "high",
+        severity: "medium",
         provider: "local",
         reason: sig.reason,
       },

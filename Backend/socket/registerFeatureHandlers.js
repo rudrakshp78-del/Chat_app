@@ -3,7 +3,10 @@ const OneToOneMessage = require("../models/OneToOneMessage");
 const ChatMessage = require("../models/chatMessage");
 const Group = require("../models/group");
 const GroupMessage = require("../models/groupMessage");
+const CallLink = require("../models/callLink");
+const AudioCall = require("../models/audioCall");
 const User = require("../models/user");
+const { dispatchIncomingCallNotification } = require("../utils/callNotifier");
 const { storeMediaPayload } = require("../utils/mediaStorage");
 const { isSafeHttpUrl } = require("../utils/authTokens");
 const {
@@ -25,6 +28,113 @@ const {
 } = require("../utils/messageCrypto");
 
 const isValidId = (id) => id && mongoose.Types.ObjectId.isValid(String(id));
+
+// Shared in-memory registry of active group voice/video call rooms across all connected sockets.
+// Key: groupId -> { groupId, roomId, groupName, callType, startedBy, starterName, startedAt, createdAtMs, notified, emptyCleanupTimer, memberIds, peers: Map<socketId, peerMeta> }
+const activeGroupCalls = new Map();
+const MAX_GROUP_CALL_PARTICIPANTS = 8;
+const GROUP_CALL_EMPTY_TTL_MS = 45 * 1000;
+const GROUP_CALL_START_RING_WINDOW_MS = 15 * 1000;
+
+function sanitizeCallAvatar(avatar) {
+  if (typeof avatar !== "string") return "";
+  const trimmed = avatar.trim();
+  if (!trimmed) return "";
+  if (isSafeHttpUrl(trimmed)) return trimmed;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed) && trimmed.length <= 250000) {
+    return trimmed;
+  }
+  return "";
+}
+
+function clearEmptyGroupCallTimer(call) {
+  if (call?.emptyCleanupTimer) {
+    clearTimeout(call.emptyCleanupTimer);
+    call.emptyCleanupTimer = null;
+  }
+}
+
+function getFreshGroupCall(groupId) {
+  const call = activeGroupCalls.get(groupId);
+  if (!call) return null;
+  if (call.peers.size === 0 && Date.now() - (call.createdAtMs || 0) > GROUP_CALL_EMPTY_TTL_MS) {
+    clearEmptyGroupCallTimer(call);
+    activeGroupCalls.delete(groupId);
+    return null;
+  }
+  return call;
+}
+
+function scheduleEmptyGroupCallCleanup(io, groupId, call) {
+  clearEmptyGroupCallTimer(call);
+  call.emptyCleanupTimer = setTimeout(() => {
+    const current = activeGroupCalls.get(groupId);
+    if (current === call && current.peers.size === 0) {
+      activeGroupCalls.delete(groupId);
+      const endedPayload = { groupId, roomId: current.roomId };
+      io.to(`group_${groupId}`).emit("group_call_ended", endedPayload);
+      if (Array.isArray(current.memberIds) && current.memberIds.length > 0) {
+        emitToUserRooms(io, current.memberIds, "group_call_ended", endedPayload);
+      }
+    }
+  }, GROUP_CALL_EMPTY_TTL_MS);
+  if (typeof call.emptyCleanupTimer.unref === "function") {
+    call.emptyCleanupTimer.unref();
+  }
+}
+
+function serializeGroupCallState(call) {
+  if (!call) return null;
+  const peersArr = Array.from(call.peers.values());
+  return {
+    groupId: call.groupId,
+    roomId: call.roomId,
+    groupName: call.groupName,
+    callType: call.callType,
+    startedBy: call.startedBy,
+    starterName: call.starterName,
+    startedAt: call.startedAt,
+    participantCount: peersArr.length,
+    participants: peersArr,
+  };
+}
+
+function removePeerFromGroupCall(io, socket, groupId) {
+  const gid = String(groupId || "");
+  if (!gid) return;
+  const roomName = `group_call_${gid}`;
+  socket.leave(roomName);
+  if (socket.data?.groupCallPeers) {
+    delete socket.data.groupCallPeers[gid];
+  }
+  const call = activeGroupCalls.get(gid);
+  if (!call) return;
+
+  const removed = call.peers.get(socket.id);
+  call.peers.delete(socket.id);
+
+  socket.to(roomName).emit("group_call_peer_left", {
+    groupId: gid,
+    socketId: socket.id,
+    userId: removed?.userId || String(socket.user_id || ""),
+  });
+
+  if (call.peers.size === 0) {
+    clearEmptyGroupCallTimer(call);
+    activeGroupCalls.delete(gid);
+    const endedPayload = { groupId: gid, roomId: call.roomId };
+    io.to(`group_${gid}`).emit("group_call_ended", endedPayload);
+    if (Array.isArray(call.memberIds) && call.memberIds.length > 0) {
+      emitToUserRooms(io, call.memberIds, "group_call_ended", endedPayload);
+    }
+  } else {
+    const state = serializeGroupCallState(call);
+    io.to(`group_${gid}`).emit("group_call_state", state);
+    if (Array.isArray(call.memberIds) && call.memberIds.length > 0) {
+      emitToUserRooms(io, call.memberIds, "group_call_state", state);
+    }
+  }
+}
 
 const TIMER_MS_MAP = {
   Off: 0,
@@ -684,13 +794,19 @@ module.exports = function registerFeatureHandlers(io, socket) {
   });
 
   // 10. Group Socket Rooms & Actions (STRICT membership verification!)
-  socket.on("group_join_room", async (data) => {
+  socket.on("group_join_room", async (data, callback) => {
     try {
       const userId = getUserId();
       const group = await loadGroupIfMember(data?.groupId, userId);
-      if (!group) return;
+      if (!group) {
+        if (typeof callback === "function") callback({ status: "error", message: "Not a member of this group" });
+        return;
+      }
       socket.join(`group_${data.groupId}`);
-    } catch {}
+      if (typeof callback === "function") callback({ status: "success" });
+    } catch {
+      if (typeof callback === "function") callback({ status: "error", message: "Could not join group room" });
+    }
   });
 
   socket.on("group_leave_room", (data) => {
@@ -730,6 +846,37 @@ module.exports = function registerFeatureHandlers(io, socket) {
         : "Text";
 
       const cleanText = String(text || "").slice(0, 4000);
+      if (safeType === "Text" && !cleanText.trim()) {
+        if (typeof callback === "function") callback({ status: "error", message: "Message text is required" });
+        return;
+      }
+      if (
+        safeType === "Location" &&
+        (!location ||
+          location.lat === null ||
+          location.lat === undefined ||
+          location.lng === null ||
+          location.lng === undefined ||
+          !Number.isFinite(Number(location.lat)) ||
+          !Number.isFinite(Number(location.lng)) ||
+          Math.abs(Number(location.lat)) > 90 ||
+          Math.abs(Number(location.lng)) > 180)
+      ) {
+        if (typeof callback === "function") callback({ status: "error", message: "Valid location coordinates are required" });
+        return;
+      }
+      if (safeType === "Poll") {
+        const cleanQ = String(poll?.question || "").trim();
+        const cleanOpts = Array.isArray(poll?.options)
+          ? poll.options
+              .map((o) => String(typeof o === "string" ? o : o?.text || "").trim())
+              .filter(Boolean)
+          : [];
+        if (!cleanQ || cleanOpts.length < 2) {
+          if (typeof callback === "function") callback({ status: "error", message: "Poll question and at least 2 options are required" });
+          return;
+        }
+      }
       const grpExtras = [];
       if (poll?.question) grpExtras.push(String(poll.question));
       if (Array.isArray(poll?.options)) {
@@ -785,6 +932,14 @@ module.exports = function registerFeatureHandlers(io, socket) {
         ? Math.max(0, Math.min(3600, Number(duration)))
         : 0;
 
+      const grpMemberSet = new Set([
+        ...(group.members || []).map(String),
+        String(group.createdBy),
+      ]);
+      const safeMentions = Array.isArray(mentions)
+        ? Array.from(new Set(mentions.filter((m) => isValidId(m) && grpMemberSet.has(String(m))).map(String))).slice(0, 50)
+        : [];
+
       const msg = await GroupMessage.create({
         group: groupId,
         sender: userId,
@@ -794,7 +949,7 @@ module.exports = function registerFeatureHandlers(io, socket) {
         fileName: String(fileName || "").slice(0, 200),
         duration: grpSafeDur,
         replyTo: safeReplyTo,
-        mentions: Array.isArray(mentions) ? mentions.filter(isValidId).slice(0, 50) : [],
+        mentions: safeMentions,
         poll:
           safeType === "Poll" && poll?.question && Array.isArray(poll.options)
             ? {
@@ -854,8 +1009,8 @@ module.exports = function registerFeatureHandlers(io, socket) {
         lastName: msg.sender?.lastName || "",
         avatar: msg.sender?.avatar || "",
       };
+      const recipients = Array.from(new Set([...(group.members || []).map(String), String(group.createdBy)]));
       if (msg.sender?.audienceProfilesEnabled) {
-        const recipients = Array.from(new Set([...(group.members || []).map(String), String(group.createdBy)]));
         emitEventWithAudienceProfile(
           io,
           msg.sender,
@@ -878,6 +1033,12 @@ module.exports = function registerFeatureHandlers(io, socket) {
         baseMsgObj.sender = safeCallbackSender;
         io.to(`group_${groupId}`).emit("group_new_message", { groupId: String(groupId), message: baseMsgObj });
       }
+      emitToUserRooms(io, recipients, "group_list_preview", {
+        groupId: String(groupId),
+        lastMessage: group.lastMessage,
+        lastMessageAt: group.lastMessageAt,
+        lastMessageSender: group.lastMessageSender,
+      });
       if (typeof callback === "function") {
         callback({ status: "success", message: { ...baseMsgObj, sender: safeCallbackSender } });
       }
@@ -887,17 +1048,29 @@ module.exports = function registerFeatureHandlers(io, socket) {
     }
   });
 
-  socket.on("group_edit_message", async (data) => {
+  socket.on("group_edit_message", async (data, callback) => {
     try {
       const userId = getUserId();
       const { groupId, messageId, text } = data || {};
       const clean = String(text || "").trim().slice(0, 4000);
-      if (!clean || !isValidId(messageId)) return;
+      if (!clean || !isValidId(messageId)) {
+        if (typeof callback === "function") callback({ status: "error", message: "Invalid edit request" });
+        return;
+      }
       const group = await loadGroupIfMember(groupId, userId);
-      if (!group) return;
+      if (!group) {
+        if (typeof callback === "function") callback({ status: "error", message: "Not a member of this group" });
+        return;
+      }
       const msg = await GroupMessage.findOne({ _id: messageId, group: groupId, sender: userId });
-      if (!msg) return;
-      if (Date.now() - new Date(msg.createdAt).getTime() > 15 * 60 * 1000) return;
+      if (!msg || msg.deleted || !["Text", "Link"].includes(msg.type)) {
+        if (typeof callback === "function") callback({ status: "error", message: "This message cannot be edited" });
+        return;
+      }
+      if (Date.now() - new Date(msg.createdAt).getTime() > 15 * 60 * 1000) {
+        if (typeof callback === "function") callback({ status: "error", message: "Edit window (15 min) has expired" });
+        return;
+      }
       const gEditModRes = await enforceContentModeration({
         userId,
         surface: "group_edit",
@@ -906,48 +1079,26 @@ module.exports = function registerFeatureHandlers(io, socket) {
         skipBurstCheck: true,
       });
       if (!gEditModRes.allowed) {
-        emitBlockedEvent(socket, { ...gEditModRes, group_id: groupId, message_id: messageId });
+        emitBlockedEvent(socket, { ...gEditModRes, group_id: groupId, message_id: messageId }, callback);
         return;
       }
       msg.text = clean;
       msg.edited = true;
       msg.editedAt = new Date();
       await msg.save();
-      await msg.populate("sender", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
-      if (msg.sender?.audienceProfilesEnabled) {
-        const msgObj = decryptMessageForClient(msg.toObject());
-        emitEventWithAudienceProfile(
-          io,
-          msg.sender,
-          (group.members || []).map(String),
-          "group_message_updated",
-          (resolved) => ({
-            groupId: String(groupId),
-            message: {
-              ...msgObj,
-              sender: {
-                _id: resolved._id,
-                firstName: resolved.firstName,
-                lastName: resolved.lastName,
-                avatar: resolved.avatar,
-              },
-            },
-          })
-        );
-      } else {
-        const msgObj = decryptMessageForClient(msg.toObject());
-        if (msgObj.sender) {
-          msgObj.sender = {
-            _id: msgObj.sender._id,
-            firstName: msgObj.sender.firstName,
-            lastName: msgObj.sender.lastName,
-            avatar: msgObj.sender.avatar,
-          };
-        }
-        io.to(`group_${groupId}`).emit("group_message_updated", { groupId: String(groupId), message: msgObj });
-      }
+      io.to(`group_${groupId}`).emit("group_message_updated", {
+        groupId: String(groupId),
+        message: {
+          _id: String(msg._id),
+          text: clean,
+          edited: true,
+          editedAt: msg.editedAt,
+        },
+      });
+      if (typeof callback === "function") callback({ status: "success" });
     } catch (err) {
       console.error("group_edit_message error:", err?.message || err);
+      if (typeof callback === "function") callback({ status: "error", message: "Failed to edit message" });
     }
   });
 
@@ -966,16 +1117,22 @@ module.exports = function registerFeatureHandlers(io, socket) {
       if (forEveryone) {
         if (String(msg.sender) !== userId && !isAdmin) {
           if (typeof callback === "function") {
-            callback({ status: "error", message: "Only the sender or an admin can delete for everyone." });
+            callback({ status: "error", message: "Only the sender or an admin can unsend this message." });
           }
           return;
         }
         msg.deleted = true;
-        msg.text = "This message was deleted";
+        msg.text = "Message unsent";
         msg.textHash = "";
         msg.file = "";
         msg.fileName = "";
         msg.transcript = "";
+        msg.poll = undefined;
+        msg.location = undefined;
+        msg.song = undefined;
+        msg.replyTo = undefined;
+        msg.viewOnce = false;
+        msg.viewedBy = [];
         msg.reactions = [];
         msg.mentions = [];
         msg.pinned = false;
@@ -1093,24 +1250,267 @@ module.exports = function registerFeatureHandlers(io, socket) {
     }
   });
 
-  // 11. Group Call Room Signaling (membership required + DB-verified starterName)
-  socket.on("group_call_start", async (data) => {
+  // 11. Group Voice & Video Call Room Management + WebRTC Mesh Signaling
+  socket.on("group_call_start", async (data, callback) => {
     try {
       const userId = getUserId();
-      const group = await loadGroupIfMember(data?.groupId, userId);
-      if (!group) return;
-      const starter = await User.findById(userId).select("firstName lastName").lean();
+      const groupId = String(data?.groupId || "").trim();
+      const group = await loadGroupIfMember(groupId, userId);
+      if (!group) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Group not found or you are not a member." });
+        }
+        return;
+      }
+      const starter = await User.findById(userId).select("firstName lastName avatar").lean();
       const starterName = `${starter?.firstName || ""} ${starter?.lastName || ""}`.trim() || "Member";
-      const memberIds = Array.from(new Set([...(group.members || []).map(String), String(group.createdBy)]));
-      emitToUserRooms(io, memberIds, "group_call_incoming", {
-        groupId: String(data.groupId),
-        groupName: group.name || "Group Call",
-        callType: data.callType === "video" ? "video" : "audio",
-        roomId: `grp_${data.groupId}`,
-        startedBy: userId,
-        starterName,
+      const memberIds = Array.from(
+        new Set([...(group.members || []).map(String), String(group.createdBy)].filter(Boolean))
+      );
+      const requestedType = data?.callType === "video" ? "video" : "audio";
+
+      let call = getFreshGroupCall(groupId);
+      const isNewCall = !call;
+      if (!call) {
+        call = {
+          groupId,
+          roomId: `grp_${groupId}`,
+          groupName: group.name || "Group Call",
+          callType: requestedType,
+          startedBy: userId,
+          starterName,
+          startedAt: new Date().toISOString(),
+          createdAtMs: Date.now(),
+          notified: false,
+          emptyCleanupTimer: null,
+          memberIds,
+          peers: new Map(),
+        };
+        activeGroupCalls.set(groupId, call);
+      } else {
+        call.groupName = group.name || call.groupName;
+        call.memberIds = memberIds;
+      }
+
+      if (call.peers.size === 0) {
+        scheduleEmptyGroupCallCleanup(io, groupId, call);
+      }
+
+      const payload = {
+        groupId,
+        groupName: call.groupName,
+        groupAvatar: sanitizeCallAvatar(group.avatar),
+        callType: call.callType,
+        roomId: call.roomId,
+        startedBy: call.startedBy,
+        starterName: call.starterName,
+        startedAt: call.startedAt,
+        participantCount: call.peers.size,
+      };
+
+      const callState = serializeGroupCallState(call);
+      // Broadcast ongoing state to everyone viewing the group chat
+      io.to(`group_${groupId}`).emit("group_call_state", callState);
+
+      // Ring all OTHER group members when a fresh call starts.
+      // Also handles the race where group_call_join_room creates the room before group_call_start resolves.
+      // Note: Do NOT call dispatchIncomingCallNotification here because it emits 1:1
+      // audio_call_notification / video_call_notification events with roomID "grp_...".
+      const otherMemberIds = memberIds.filter((mid) => mid !== userId);
+      const shouldNotify =
+        !call.notified &&
+        (isNewCall ||
+          (call.startedBy === userId &&
+            Date.now() - (call.createdAtMs || 0) < GROUP_CALL_START_RING_WINDOW_MS));
+      if (shouldNotify && otherMemberIds.length > 0) {
+        call.notified = true;
+        emitToUserRooms(io, otherMemberIds, "group_call_incoming", payload);
+      }
+
+      if (typeof callback === "function") {
+        callback({ status: "success", call: callState, isNewCall });
+      }
+    } catch (err) {
+      console.error("group_call_start error:", err?.message || err);
+      if (typeof callback === "function") {
+        callback({ status: "error", message: "Could not start group call." });
+      }
+    }
+  });
+
+  socket.on("group_call_get_active", async (data, callback) => {
+    try {
+      const userId = getUserId();
+      const groupId = String(data?.groupId || "").trim();
+      if (!isValidId(groupId)) {
+        if (typeof callback === "function") callback({ status: "success", call: null });
+        return;
+      }
+      const group = await loadGroupIfMember(groupId, userId);
+      if (!group) {
+        if (typeof callback === "function") callback({ status: "success", call: null });
+        return;
+      }
+      const call = getFreshGroupCall(groupId);
+      if (typeof callback === "function") {
+        callback({ status: "success", call: call ? serializeGroupCallState(call) : null });
+      }
+    } catch {
+      if (typeof callback === "function") callback({ status: "success", call: null });
+    }
+  });
+
+  socket.on("group_call_join_room", async (data, callback) => {
+    try {
+      const userId = getUserId();
+      const groupId = String(data?.groupId || "").trim();
+      const group = await loadGroupIfMember(groupId, userId);
+      if (!group) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Not authorized to join this group call." });
+        }
+        return;
+      }
+
+      const memberIds = Array.from(
+        new Set([...(group.members || []).map(String), String(group.createdBy)].filter(Boolean))
+      );
+      const me = await User.findById(userId).select("_id firstName lastName avatar").lean();
+      const myName = `${me?.firstName || ""} ${me?.lastName || ""}`.trim() || "Member";
+
+      let call = getFreshGroupCall(groupId);
+      if (!call) {
+        call = {
+          groupId,
+          roomId: `grp_${groupId}`,
+          groupName: group.name || "Group Call",
+          callType: data?.callType === "video" ? "video" : "audio",
+          startedBy: userId,
+          starterName: myName,
+          startedAt: new Date().toISOString(),
+          createdAtMs: Date.now(),
+          notified: false,
+          emptyCleanupTimer: null,
+          memberIds,
+          peers: new Map(),
+        };
+        activeGroupCalls.set(groupId, call);
+      } else {
+        call.memberIds = memberIds;
+      }
+
+      if (!call.peers.has(socket.id) && call.peers.size >= MAX_GROUP_CALL_PARTICIPANTS) {
+        if (typeof callback === "function") {
+          callback({
+            status: "error",
+            message: `Group call is full (max ${MAX_GROUP_CALL_PARTICIPANTS} participants).`,
+          });
+        }
+        return;
+      }
+
+      clearEmptyGroupCallTimer(call);
+
+      const peerMeta = {
+        socketId: socket.id,
+        userId,
+        name: myName,
+        avatar: sanitizeCallAvatar(me?.avatar),
+        muted: Boolean(data?.muted),
+        videoOff: Boolean(data?.videoOff ?? call.callType !== "video"),
+      };
+
+      const roomName = `group_call_${groupId}`;
+      const existingPeers = Array.from(call.peers.values()).filter((p) => p.socketId !== socket.id);
+
+      call.peers.set(socket.id, peerMeta);
+      socket.data.groupCallPeers = socket.data.groupCallPeers || {};
+      socket.data.groupCallPeers[groupId] = peerMeta;
+      await socket.join(roomName);
+
+      socket.to(roomName).emit("group_call_peer_joined", {
+        groupId,
+        peer: peerMeta,
+      });
+
+      const callState = serializeGroupCallState(call);
+      io.to(`group_${groupId}`).emit("group_call_state", callState);
+      emitToUserRooms(io, memberIds, "group_call_state", callState);
+
+      if (typeof callback === "function") {
+        callback({
+          status: "success",
+          peers: existingPeers,
+          selfSocketId: socket.id,
+          call: callState,
+        });
+      }
+    } catch (err) {
+      console.error("group_call_join_room error:", err?.message || err);
+      if (typeof callback === "function") {
+        callback({ status: "error", message: "Failed to join group call." });
+      }
+    }
+  });
+
+  socket.on("group_call_signal", (data) => {
+    try {
+      const groupId = String(data?.groupId || "").trim();
+      const targetSocketId = String(data?.targetSocketId || "").trim();
+      if (!isValidId(groupId) || !targetSocketId) return;
+      const roomName = `group_call_${groupId}`;
+      if (!socket.rooms.has(roomName)) return;
+      const call = activeGroupCalls.get(groupId);
+      if (!call || !call.peers.has(socket.id) || !call.peers.has(targetSocketId)) return;
+      io.to(targetSocketId).emit("group_call_signal", {
+        groupId,
+        fromSocketId: socket.id,
+        fromUserId: getUserId(),
+        signal: data?.signal,
+        mediaState:
+          data?.mediaState && typeof data.mediaState === "object"
+            ? {
+                muted: Boolean(data.mediaState.muted),
+                videoOff: Boolean(data.mediaState.videoOff),
+              }
+            : undefined,
       });
     } catch {}
+  });
+
+  socket.on("group_call_media_state", (data) => {
+    const groupId = String(data?.groupId || "").trim();
+    if (!isValidId(groupId)) return;
+    const roomName = `group_call_${groupId}`;
+    if (!socket.rooms.has(roomName)) return;
+    const muted = Boolean(data?.muted);
+    const videoOff = Boolean(data?.videoOff);
+    const call = activeGroupCalls.get(groupId);
+    const entry = call?.peers.get(socket.id);
+    if (entry) {
+      entry.muted = muted;
+      entry.videoOff = videoOff;
+    }
+    socket.to(roomName).emit("group_call_media_state", {
+      groupId,
+      socketId: socket.id,
+      userId: getUserId(),
+      muted,
+      videoOff,
+    });
+  });
+
+  socket.on("group_call_leave_room", (data) => {
+    const groupId = String(data?.groupId || "").trim();
+    if (!isValidId(groupId)) return;
+    removePeerFromGroupCall(io, socket, groupId);
+  });
+
+  socket.on("group_call_decline", (data) => {
+    // Declining only dismisses it for this user; the group call continues for everyone else.
+    const groupId = String(data?.groupId || "").trim();
+    if (!isValidId(groupId)) return;
+    socket.emit("group_call_declined_ack", { groupId });
   });
 
   // 12. In-Call Emoji Reactions
@@ -1135,5 +1535,466 @@ module.exports = function registerFeatureHandlers(io, socket) {
         });
       }
     } catch {}
+  });
+
+  // 13. Call Link Real-Time Room & WebRTC Mesh Signaling
+  socket.on("call_link_join_room", async (data, callback) => {
+    try {
+      const userId = getUserId();
+      const code = String(data?.code || "").trim().toLowerCase();
+      if (!/^[a-f0-9]{6,32}$/.test(code)) {
+        if (typeof callback === "function") callback({ status: "error", message: "Invalid call link code" });
+        return;
+      }
+      const link = await CallLink.findOne({
+        code,
+        active: true,
+        $or: [{ expiresAt: { $gt: new Date() } }, { expiresAt: { $exists: false } }],
+      }).select("creator callType title").lean();
+      if (!link) {
+        if (typeof callback === "function") callback({ status: "error", message: "Call link expired or revoked" });
+        return;
+      }
+      if (String(link.creator) !== userId && (await isBlockedBetween(userId, link.creator))) {
+        if (typeof callback === "function") callback({ status: "error", message: "Not authorized for this call link" });
+        return;
+      }
+
+      const roomName = `call_link_${code}`;
+      const me = await User.findById(userId).select("_id firstName lastName avatar").lean();
+      const peerMeta = {
+        socketId: socket.id,
+        userId,
+        name: `${me?.firstName || ""} ${me?.lastName || ""}`.trim() || "Participant",
+        avatar: me?.avatar || "",
+      };
+      socket.data.callLinkPeers = socket.data.callLinkPeers || {};
+      socket.data.callLinkPeers[code] = peerMeta;
+
+      await socket.join(roomName);
+      const roomSockets = await io.in(roomName).fetchSockets();
+      const peers = roomSockets
+        .filter((s) => s.id !== socket.id && s.data?.callLinkPeers?.[code])
+        .map((s) => s.data.callLinkPeers[code]);
+
+      socket.to(roomName).emit("call_link_peer_joined", {
+        code,
+        peer: peerMeta,
+      });
+
+      if (typeof callback === "function") {
+        callback({ status: "success", peers, selfSocketId: socket.id });
+      }
+    } catch (err) {
+      console.error("call_link_join_room error:", err?.message || err);
+      if (typeof callback === "function") callback({ status: "error", message: "Failed to join call room" });
+    }
+  });
+
+  socket.on("call_link_leave_room", (data) => {
+    const code = String(data?.code || "").trim().toLowerCase();
+    if (!/^[a-f0-9]{6,32}$/.test(code)) return;
+    const roomName = `call_link_${code}`;
+    socket.leave(roomName);
+    if (socket.data?.callLinkPeers) {
+      delete socket.data.callLinkPeers[code];
+    }
+    socket.to(roomName).emit("call_link_peer_left", {
+      code,
+      socketId: socket.id,
+      userId: getUserId(),
+    });
+  });
+
+  socket.on("call_link_signal", (data) => {
+    try {
+      const code = String(data?.code || "").trim().toLowerCase();
+      const targetSocketId = String(data?.targetSocketId || "").trim();
+      if (!/^[a-f0-9]{6,32}$/.test(code) || !targetSocketId) return;
+      const roomName = `call_link_${code}`;
+      if (!socket.rooms.has(roomName)) return;
+      io.to(targetSocketId).emit("call_link_signal", {
+        code,
+        fromSocketId: socket.id,
+        fromUserId: getUserId(),
+        signal: data?.signal,
+        mediaState: data?.mediaState,
+      });
+    } catch {}
+  });
+
+  socket.on("call_link_media_state", (data) => {
+    const code = String(data?.code || "").trim().toLowerCase();
+    if (!/^[a-f0-9]{6,32}$/.test(code)) return;
+    const roomName = `call_link_${code}`;
+    if (!socket.rooms.has(roomName)) return;
+    socket.to(roomName).emit("call_link_media_state", {
+      code,
+      socketId: socket.id,
+      userId: getUserId(),
+      muted: Boolean(data?.muted),
+      videoOff: Boolean(data?.videoOff),
+    });
+  });
+
+  socket.on("disconnecting", () => {
+    const peersMap = socket.data?.callLinkPeers;
+    if (peersMap && typeof peersMap === "object") {
+      Object.keys(peersMap).forEach((code) => {
+        socket.to(`call_link_${code}`).emit("call_link_peer_left", {
+          code,
+          socketId: socket.id,
+          userId: getUserId(),
+        });
+      });
+    }
+    const groupPeersMap = socket.data?.groupCallPeers;
+    if (groupPeersMap && typeof groupPeersMap === "object") {
+      Object.keys(groupPeersMap).forEach((gid) => {
+        removePeerFromGroupCall(io, socket, gid);
+      });
+    }
+  });
+
+  // 14. Voice Call Hold / Resume & Multi-Person Conference Calling
+  socket.on("audio_call_hold", async (data) => {
+    try {
+      const userId = getUserId();
+      const roomID = String(data?.roomID || data?.call_id || "").trim();
+      if (!isValidId(roomID)) return;
+      const callDoc = await AudioCall.findById(roomID)
+        .select("participants from to status")
+        .lean();
+      if (!callDoc) return;
+      const participantIds = Array.from(
+        new Set([
+          ...(callDoc.participants || []).map(String),
+          ...(callDoc.from ? [String(callDoc.from)] : []),
+          ...(callDoc.to ? [String(callDoc.to)] : []),
+        ])
+      );
+      if (!participantIds.includes(userId)) return;
+      const payload = {
+        roomID,
+        call_id: roomID,
+        from: userId,
+        onHold: Boolean(data?.onHold),
+      };
+      socket.to(`call_${roomID}`).emit("audio_call_hold_state", payload);
+      emitToUserRooms(
+        io,
+        participantIds.filter((pid) => pid !== userId),
+        "audio_call_hold_state",
+        payload
+      );
+    } catch (err) {
+      console.error("audio_call_hold error:", err?.message || err);
+    }
+  });
+
+  socket.on("audio_conference_peer_ready", async (data) => {
+    try {
+      const userId = getUserId();
+      const roomID = String(data?.roomID || data?.call_id || "").trim();
+      if (!isValidId(roomID)) return;
+      const callDoc = await AudioCall.findById(roomID)
+        .select("participants from to")
+        .lean();
+      if (!callDoc) return;
+      const participantIds = Array.from(
+        new Set([
+          ...(callDoc.participants || []).map(String),
+          ...(callDoc.from ? [String(callDoc.from)] : []),
+          ...(callDoc.to ? [String(callDoc.to)] : []),
+        ])
+      );
+      if (!participantIds.includes(userId)) return;
+      const me = await User.findById(userId)
+        .select("_id firstName lastName avatar")
+        .lean();
+      const payload = {
+        roomID,
+        userId,
+        name: `${me?.firstName || ""} ${me?.lastName || ""}`.trim() || "Participant",
+        avatar: me?.avatar || "",
+      };
+      socket.to(`call_${roomID}`).emit("audio_conference_peer_ready", payload);
+      emitToUserRooms(
+        io,
+        participantIds.filter((pid) => pid !== userId),
+        "audio_conference_peer_ready",
+        payload
+      );
+    } catch (err) {
+      console.error("audio_conference_peer_ready error:", err?.message || err);
+    }
+  });
+
+  socket.on("audio_conference_invite", async (data, callback) => {
+    try {
+      const userId = getUserId();
+      const roomID = String(data?.roomID || data?.call_id || "").trim();
+      const rawInvitees = Array.isArray(data?.inviteeIds) ? data.inviteeIds : [];
+      const inviteeIds = Array.from(
+        new Set(rawInvitees.map(String).filter((id) => isValidId(id) && id !== userId))
+      ).slice(0, 6);
+
+      if (!isValidId(roomID) || inviteeIds.length === 0) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Select at least one person to add." });
+        }
+        return;
+      }
+
+      const callDoc = await AudioCall.findById(roomID);
+      if (!callDoc) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Active call not found." });
+        }
+        return;
+      }
+
+      const currentIds = new Set([
+        ...(callDoc.participants || []).map(String),
+        ...(callDoc.from ? [String(callDoc.from)] : []),
+        ...(callDoc.to ? [String(callDoc.to)] : []),
+      ]);
+      if (!currentIds.has(userId)) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Not authorized for this call." });
+        }
+        return;
+      }
+
+      const [inviter, candidateUsers] = await Promise.all([
+        User.findById(userId)
+          .select("_id firstName lastName avatar status blocked_users")
+          .lean(),
+        User.find({ _id: { $in: inviteeIds }, verified: true })
+          .select("_id firstName lastName avatar status blocked_users")
+          .lean(),
+      ]);
+
+      const inviterBlocked = new Set((inviter?.blocked_users || []).map(String));
+      const addedUsers = [];
+      for (const u of candidateUsers) {
+        if (currentIds.size >= 8) break;
+        const tid = String(u._id);
+        if (inviterBlocked.has(tid)) continue;
+        if ((u.blocked_users || []).some((b) => String(b) === userId)) continue;
+        if (!currentIds.has(tid)) {
+          currentIds.add(tid);
+          callDoc.participants.push(u._id);
+        }
+        addedUsers.push(u);
+      }
+
+      if (addedUsers.length === 0) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "No eligible users could be added (max 8 participants)." });
+        }
+        return;
+      }
+
+      if (callDoc.status === "Ended") {
+        callDoc.status = "Ongoing";
+      }
+      await callDoc.save();
+
+      const allUsers = await User.find({ _id: { $in: Array.from(currentIds) } })
+        .select("_id firstName lastName avatar status")
+        .lean();
+      const safeAllParticipants = allUsers.map((u) => ({
+        _id: String(u._id),
+        firstName: u.firstName || "",
+        lastName: u.lastName || "",
+        avatar: u.avatar || "",
+      }));
+      const safeInviter = {
+        _id: String(inviter?._id || userId),
+        firstName: inviter?.firstName || "User",
+        lastName: inviter?.lastName || "",
+        avatar: inviter?.avatar || "",
+      };
+
+      const confPayload = {
+        roomID,
+        call_id: roomID,
+        participants: safeAllParticipants,
+        isConference: safeAllParticipants.length > 2,
+      };
+      io.to(`call_${roomID}`).emit("audio_conference_participants_updated", confPayload);
+      emitToUserRooms(
+        io,
+        Array.from(currentIds),
+        "audio_conference_participants_updated",
+        confPayload
+      );
+
+      for (const target of addedUsers) {
+        const tid = String(target._id);
+        const callNotif = {
+          roomID,
+          call_id: roomID,
+          streamID: userId,
+          from: userId,
+          to: tid,
+          userID: tid,
+          userName: `${safeInviter.firstName} ${safeInviter.lastName}`.trim(),
+          from_user: safeInviter,
+          to_user: {
+            _id: tid,
+            firstName: target.firstName || "",
+            lastName: target.lastName || "",
+            avatar: target.avatar || "",
+          },
+          isConference: true,
+          conferenceParticipants: safeAllParticipants,
+        };
+        emitToUserRooms(io, [tid], "audio_call_notification", callNotif);
+        dispatchIncomingCallNotification({
+          io,
+          callType: "audio",
+          roomID,
+          fromUserId: userId,
+          toUserId: tid,
+          fromUser: inviter,
+          toUser: target,
+        }).catch(() => {});
+      }
+
+      if (typeof callback === "function") {
+        callback({
+          status: "success",
+          addedCount: addedUsers.length,
+          participants: safeAllParticipants,
+        });
+      }
+    } catch (err) {
+      console.error("audio_conference_invite error:", err?.message || err);
+      if (typeof callback === "function") {
+        callback({ status: "error", message: "Could not add participants." });
+      }
+    }
+  });
+
+  socket.on("audio_conference_merge", async (data, callback) => {
+    try {
+      const userId = getUserId();
+      const primaryRoomID = String(data?.primaryRoomID || "").trim();
+      const secondaryRoomID = String(data?.secondaryRoomID || "").trim();
+      if (!isValidId(primaryRoomID) || !isValidId(secondaryRoomID) || primaryRoomID === secondaryRoomID) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Invalid calls to merge." });
+        }
+        return;
+      }
+
+      const [primaryDoc, secondaryDoc] = await Promise.all([
+        AudioCall.findById(primaryRoomID),
+        AudioCall.findById(secondaryRoomID),
+      ]);
+      if (!primaryDoc || !secondaryDoc) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "One of the calls is no longer active." });
+        }
+        return;
+      }
+
+      const primarySet = new Set([
+        ...(primaryDoc.participants || []).map(String),
+        ...(primaryDoc.from ? [String(primaryDoc.from)] : []),
+        ...(primaryDoc.to ? [String(primaryDoc.to)] : []),
+      ]);
+      const secondarySet = new Set([
+        ...(secondaryDoc.participants || []).map(String),
+        ...(secondaryDoc.from ? [String(secondaryDoc.from)] : []),
+        ...(secondaryDoc.to ? [String(secondaryDoc.to)] : []),
+      ]);
+      if (!primarySet.has(userId) || !secondarySet.has(userId)) {
+        if (typeof callback === "function") {
+          callback({ status: "error", message: "Not authorized to merge these calls." });
+        }
+        return;
+      }
+
+      const mergedIds = new Set(primarySet);
+      secondarySet.forEach((pid) => {
+        if (mergedIds.size < 8) mergedIds.add(pid);
+      });
+      primaryDoc.participants = Array.from(mergedIds);
+      await primaryDoc.save();
+
+      const allUsers = await User.find({ _id: { $in: Array.from(mergedIds) } })
+        .select("_id firstName lastName avatar")
+        .lean();
+      const safeParticipants = allUsers.map((u) => ({
+        _id: String(u._id),
+        firstName: u.firstName || "",
+        lastName: u.lastName || "",
+        avatar: u.avatar || "",
+      }));
+
+      const mergePayload = {
+        fromRoomID: secondaryRoomID,
+        toRoomID: primaryRoomID,
+        roomID: primaryRoomID,
+        participants: safeParticipants,
+        mergedBy: userId,
+      };
+      io.to(`call_${secondaryRoomID}`).emit("audio_conference_merged", mergePayload);
+      emitToUserRooms(
+        io,
+        Array.from(secondarySet).filter((id) => id !== userId),
+        "audio_conference_merged",
+        mergePayload
+      );
+      const updatePayload = {
+        roomID: primaryRoomID,
+        call_id: primaryRoomID,
+        participants: safeParticipants,
+        isConference: safeParticipants.length > 2,
+      };
+      io.to(`call_${primaryRoomID}`).emit("audio_conference_participants_updated", updatePayload);
+      emitToUserRooms(io, Array.from(mergedIds), "audio_conference_participants_updated", updatePayload);
+
+      if (typeof callback === "function") {
+        callback({ status: "success", roomID: primaryRoomID, participants: safeParticipants });
+      }
+    } catch (err) {
+      console.error("audio_conference_merge error:", err?.message || err);
+      if (typeof callback === "function") {
+        callback({ status: "error", message: "Failed to merge calls." });
+      }
+    }
+  });
+
+  socket.on("audio_conference_leave", async (data) => {
+    try {
+      const userId = getUserId();
+      const roomID = String(data?.roomID || data?.call_id || "").trim();
+      if (!isValidId(roomID)) return;
+      const callDoc = await AudioCall.findById(roomID);
+      if (!callDoc) return;
+      const currentIds = new Set((callDoc.participants || []).map(String));
+      if (!currentIds.has(userId) && String(callDoc.from) !== userId && String(callDoc.to) !== userId) {
+        return;
+      }
+      callDoc.participants = (callDoc.participants || []).filter((p) => String(p) !== userId);
+      await callDoc.save();
+      socket.leave(`call_${roomID}`);
+
+      const remainingIds = (callDoc.participants || []).map(String);
+      const leavePayload = {
+        roomID,
+        call_id: roomID,
+        userId,
+        remainingCount: remainingIds.length,
+      };
+      socket.to(`call_${roomID}`).emit("audio_conference_peer_left", leavePayload);
+      emitToUserRooms(io, remainingIds, "audio_conference_peer_left", leavePayload);
+    } catch (err) {
+      console.error("audio_conference_leave error:", err?.message || err);
+    }
   });
 };

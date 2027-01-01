@@ -53,14 +53,27 @@ const isValidId = (id) => id && mongoose.Types.ObjectId.isValid(String(id));
 
 const ensureAdmin = (group, userId) => {
   const uid = String(userId);
-  if (String(group.createdBy) === uid) return true;
+  if (String(group.createdBy?._id || group.createdBy) === uid) return true;
   return (group.admins || []).some((a) => String(a?._id || a) === uid);
 };
 
 const ensureMember = (group, userId) => {
   const uid = String(userId);
-  if (String(group.createdBy) === uid) return true;
+  if (String(group.createdBy?._id || group.createdBy) === uid) return true;
   return (group.members || []).some((m) => String(m?._id || m) === uid);
+};
+
+const MAX_GROUP_MEMBERS = 256;
+
+const emitGroupsListRefresh = (io, memberIds = [], extra = {}) => {
+  if (!io || !Array.isArray(memberIds)) return;
+  const seen = new Set();
+  memberIds.forEach((rawId) => {
+    const mid = String(rawId?._id || rawId || "");
+    if (!mid || seen.has(mid)) return;
+    seen.add(mid);
+    io.to(mid).to(`user_${mid}`).emit("groups_updated", extra);
+  });
 };
 
 const issueFreshToken = (userId, tokenVersion = 0, sessionId = null) =>
@@ -829,7 +842,7 @@ exports.deleteAccount = catchAsync(async (req, res) => {
     ),
     ...ownedGroupOps,
     CallLink.deleteMany({ creator: uid }),
-    CallLink.updateMany({}, { $pull: { participants: uid } }),
+    CallLink.updateMany({}, { $pull: { participants: { user: uid } } }),
     User.findByIdAndDelete(uid),
   ]);
 
@@ -909,10 +922,11 @@ exports.updateGroupInfo = catchAsync(async (req, res) => {
 
   const nextName = typeof req.body.name === "string" && req.body.name.trim() ? req.body.name.trim().slice(0, 64) : "";
   const nextDesc = typeof req.body.description === "string" ? req.body.description.trim().slice(0, 300) : "";
+  const rawAvatar = typeof req.body.avatar === "string" ? req.body.avatar.trim() : "";
+  const isLegacySvgAvatar = /^data:image\/svg\+xml\b/i.test(rawAvatar);
   const nextAvatar =
-    typeof req.body.avatar === "string" &&
-    req.body.avatar.trim().toLowerCase().startsWith("data:image/")
-      ? req.body.avatar.trim()
+    !isLegacySvgAvatar && rawAvatar.toLowerCase().startsWith("data:image/")
+      ? rawAvatar
       : "";
   if (nextAvatar && nextAvatar.length > 2800000) {
     return res.status(400).json({ status: "error", message: "Group avatar exceeds 2 MB limit." });
@@ -934,8 +948,8 @@ exports.updateGroupInfo = catchAsync(async (req, res) => {
 
   if (typeof req.body.name === "string" && req.body.name.trim()) group.name = req.body.name.trim().slice(0, 64);
   if (typeof req.body.description === "string") group.description = req.body.description.trim().slice(0, 300);
-  if (typeof req.body.avatar === "string") {
-    const av = req.body.avatar.trim();
+  if (typeof req.body.avatar === "string" && !isLegacySvgAvatar) {
+    const av = rawAvatar;
     if (!av) {
       group.avatar = "";
     } else if (isSafeHttpUrl(av) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(av)) {
@@ -953,7 +967,10 @@ exports.updateGroupInfo = catchAsync(async (req, res) => {
   const safeGroupBroadcast = group.toObject();
   delete safeGroupBroadcast.inviteCode;
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", safeGroupBroadcast);
+  if (io) {
+    io.to(`group_${id}`).emit("group_updated", safeGroupBroadcast);
+    emitGroupsListRefresh(io, [...(group.members || []), group.createdBy], { groupId: String(id) });
+  }
   res.status(200).json({ status: "success", data: group });
 });
 
@@ -974,10 +991,10 @@ exports.addGroupMembers = catchAsync(async (req, res) => {
   );
   const myIdStr = String(req.user._id);
   const myBlockedSet = new Set((req.user.blocked_users || []).map(String));
-  const myFriendsSet = new Set((req.user.friends || []).map(String));
   const existingSet = new Set(group.members.map(String));
   const added = [];
   for (const u of users) {
+    if (existingSet.size >= MAX_GROUP_MEMBERS) break;
     const uidStr = String(u._id);
     if (existingSet.has(uidStr)) continue;
     if (myBlockedSet.has(uidStr)) continue;
@@ -993,12 +1010,26 @@ exports.addGroupMembers = catchAsync(async (req, res) => {
     existingSet.add(uidStr);
     added.push(u);
   }
-  await group.save();
+  if (added.length > 0) {
+    await group.save();
+    await GroupMessage.create({
+      group: group._id,
+      sender: req.user._id,
+      type: "System",
+      text:
+        added.length === 1
+          ? `${req.user.firstName || "Admin"} added ${added[0].firstName || "a member"}`
+          : `${req.user.firstName || "Admin"} added ${added.length} members`,
+    }).catch(() => {});
+  }
 
   const io = req.app.get("io");
   const safeGrp = group.toObject();
   delete safeGrp.inviteCode;
-  if (io) io.to(`group_${id}`).emit("group_updated", safeGrp);
+  if (io && added.length > 0) {
+    io.to(`group_${id}`).emit("group_updated", safeGrp);
+    emitGroupsListRefresh(io, [...(group.members || []), group.createdBy], { groupId: String(id) });
+  }
 
   res.status(200).json({ status: "success", addedCount: added.length, data: safeGrp });
 });
@@ -1017,8 +1048,38 @@ exports.removeGroupMember = catchAsync(async (req, res) => {
   if (String(group.createdBy) === String(memberId) && !isSelf) {
     return res.status(403).json({ status: "error", message: "The group creator cannot be removed" });
   }
-  group.members = group.members.filter((m) => String(m) !== String(memberId));
-  group.admins = (group.admins || []).filter((a) => String(a) !== String(memberId));
+  if (!ensureMember(group, memberId)) {
+    return res.status(404).json({ status: "error", message: "Member is not in this group" });
+  }
+
+  const midStr = String(memberId);
+  group.members = group.members.filter((m) => String(m) !== midStr);
+  group.admins = (group.admins || []).filter((a) => String(a) !== midStr);
+
+  // Clean up leaving/removed member's chat state refs
+  await User.findByIdAndUpdate(midStr, {
+    $pull: {
+      archivedChats: String(id),
+      pinnedChats: String(id),
+      mutedChats: { chatId: String(id) },
+    },
+  }).catch(() => {});
+
+  const io = req.app.get("io");
+  if (group.members.length === 0) {
+    await Promise.all([
+      Group.findByIdAndDelete(id),
+      GroupMessage.deleteMany({ group: id }),
+      ScheduledMessage.deleteMany({ groupId: id }),
+    ]);
+    if (io) {
+      io.in(midStr).socketsLeave(`group_${id}`);
+      io.in(`user_${midStr}`).socketsLeave(`group_${id}`);
+      io.to(midStr).to(`user_${midStr}`).emit("groups_updated", { deletedId: String(id) });
+    }
+    return res.status(200).json({ status: "success", deleted: true, data: null });
+  }
+
   // Recompute memberNames from actual remaining members so duplicate full names never collide
   const remainingUsers = await User.find({ _id: { $in: group.members } })
     .select("firstName lastName")
@@ -1028,7 +1089,7 @@ exports.removeGroupMember = catchAsync(async (req, res) => {
     .filter(Boolean);
 
   // If creator leaves voluntarily, transfer ownership to an admin or remaining member
-  if (String(group.createdBy) === String(memberId)) {
+  if (String(group.createdBy) === midStr) {
     const nextOwner = group.admins[0] || group.members[0];
     if (nextOwner) {
       group.createdBy = nextOwner;
@@ -1046,19 +1107,19 @@ exports.removeGroupMember = catchAsync(async (req, res) => {
     text: isSelf ? `${req.user.firstName || "Member"} left the group` : `${req.user.firstName || "Admin"} removed a member`,
   });
 
-  const io = req.app.get("io");
+  const safeGrp = group.toObject();
+  delete safeGrp.inviteCode;
   if (io) {
-    const midStr = String(memberId);
     // Evict removed member's sockets from the group room immediately so they stop receiving messages
     io.in(midStr).socketsLeave(`group_${id}`);
     io.in(`user_${midStr}`).socketsLeave(`group_${id}`);
-    const safeGrp = group.toObject();
-    delete safeGrp.inviteCode;
     io.to(`group_${id}`).emit("group_updated", safeGrp);
     io.to(midStr).to(`user_${midStr}`).emit("groups_updated", { deletedId: String(id) });
+    emitGroupsListRefresh(io, [...(group.members || []), group.createdBy], { groupId: String(id) });
   }
 
-  res.status(200).json({ status: "success", data: group });
+  const responseData = !isSelf && ensureAdmin(group, req.user._id) ? group : safeGrp;
+  res.status(200).json({ status: "success", data: responseData });
 });
 
 exports.promoteGroupAdmin = catchAsync(async (req, res) => {
@@ -1077,12 +1138,21 @@ exports.promoteGroupAdmin = catchAsync(async (req, res) => {
   if (!(group.admins || []).some((a) => String(a) === String(memberId))) {
     group.admins = [...(group.admins || []), memberId];
     await group.save();
+    await GroupMessage.create({
+      group: group._id,
+      sender: req.user._id,
+      type: "System",
+      text: `${req.user.firstName || "Admin"} promoted a member to admin`,
+    }).catch(() => {});
   }
   const safeGrp = group.toObject();
   delete safeGrp.inviteCode;
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", safeGrp);
-  res.status(200).json({ status: "success", data: group });
+  if (io) {
+    io.to(`group_${id}`).emit("group_updated", safeGrp);
+    emitGroupsListRefresh(io, [...(group.members || []), group.createdBy], { groupId: String(id) });
+  }
+  res.status(200).json({ status: "success", data: safeGrp });
 });
 
 exports.demoteGroupAdmin = catchAsync(async (req, res) => {
@@ -1095,13 +1165,25 @@ exports.demoteGroupAdmin = catchAsync(async (req, res) => {
   if (String(group.createdBy) !== String(req.user._id)) {
     return res.status(403).json({ status: "error", message: "Only the group creator can remove admins" });
   }
+  if (String(group.createdBy) === String(memberId)) {
+    return res.status(403).json({ status: "error", message: "The group creator cannot be demoted" });
+  }
   group.admins = (group.admins || []).filter((a) => String(a) !== String(memberId));
   await group.save();
+  await GroupMessage.create({
+    group: group._id,
+    sender: req.user._id,
+    type: "System",
+    text: `${req.user.firstName || "Creator"} removed admin rights from a member`,
+  }).catch(() => {});
   const safeGrp = group.toObject();
   delete safeGrp.inviteCode;
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_updated", safeGrp);
-  res.status(200).json({ status: "success", data: group });
+  if (io) {
+    io.to(`group_${id}`).emit("group_updated", safeGrp);
+    emitGroupsListRefresh(io, [...(group.members || []), group.createdBy], { groupId: String(id) });
+  }
+  res.status(200).json({ status: "success", data: safeGrp });
 });
 
 exports.generateGroupInviteCode = catchAsync(async (req, res) => {
@@ -1114,10 +1196,10 @@ exports.generateGroupInviteCode = catchAsync(async (req, res) => {
   if (!ensureAdmin(group, req.user._id)) {
     return res.status(403).json({ status: "error", message: "Only admins can manage invite links" });
   }
-  group.inviteCode = crypto.randomBytes(6).toString("hex");
+  group.inviteCode = crypto.randomBytes(12).toString("hex");
   group.inviteEnabled = true;
   await group.save();
-  res.status(200).json({ status: "success", data: { inviteCode: group.inviteCode } });
+  res.status(200).json({ status: "success", data: { inviteCode: group.inviteCode, inviteEnabled: true } });
 });
 
 exports.joinGroupByInvite = catchAsync(async (req, res) => {
@@ -1159,7 +1241,12 @@ exports.joinGroupByInvite = catchAsync(async (req, res) => {
     const safeGrp = updatedGroup.toObject();
     delete safeGrp.inviteCode;
     const io = req.app.get("io");
-    if (io) io.to(`group_${group._id}`).emit("group_updated", safeGrp);
+    if (io) {
+      io.to(`group_${group._id}`).emit("group_updated", safeGrp);
+      emitGroupsListRefresh(io, [...(updatedGroup.members || []), updatedGroup.createdBy], {
+        groupId: String(group._id),
+      });
+    }
     return res.status(200).json({ status: "success", data: safeGrp });
   }
   const safeExisting = group.toObject();
@@ -1256,6 +1343,28 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
   if (safeType === "Text" && !safeText.trim()) {
     return res.status(400).json({ status: "error", message: "Message text is required" });
   }
+  if (
+    safeType === "Location" &&
+    (!location ||
+      typeof location !== "object" ||
+      !Number.isFinite(Number(location.lat)) ||
+      !Number.isFinite(Number(location.lng)) ||
+      Math.abs(Number(location.lat)) > 90 ||
+      Math.abs(Number(location.lng)) > 180)
+  ) {
+    return res.status(400).json({ status: "error", message: "Valid location coordinates are required" });
+  }
+  if (safeType === "Poll") {
+    const cleanQ = String(poll?.question || "").trim();
+    const cleanOpts = Array.isArray(poll?.options)
+      ? poll.options
+          .map((o) => String(typeof o === "string" ? o : o?.text || "").trim())
+          .filter(Boolean)
+      : [];
+    if (!cleanQ || cleanOpts.length < 2) {
+      return res.status(400).json({ status: "error", message: "Poll question and at least 2 options are required" });
+    }
+  }
 
   let builtReplyTo = undefined;
   if (isValidId(replyTo)) {
@@ -1329,6 +1438,14 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
   const timerMs = TIMER_MS_MAP[group.disappearingTimer] || 0;
   const expiresAt = timerMs > 0 ? new Date(Date.now() + timerMs) : null;
 
+  const groupMemberSet = new Set([
+    ...(group.members || []).map((m) => String(m?._id || m)),
+    String(group.createdBy?._id || group.createdBy),
+  ]);
+  const safeMentions = Array.isArray(mentions)
+    ? Array.from(new Set(mentions.filter((m) => isValidId(m) && groupMemberSet.has(String(m))).map(String))).slice(0, 50)
+    : [];
+
   const msg = await GroupMessage.create({
     group: id,
     sender: req.user._id,
@@ -1338,7 +1455,7 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
     fileName: String(fileName || "").slice(0, 200),
     duration: Number.isFinite(Number(duration)) ? Math.max(0, Math.min(3600, Number(duration))) : 0,
     replyTo: builtReplyTo,
-    mentions: Array.isArray(mentions) ? mentions.filter(isValidId).slice(0, 50) : [],
+    mentions: safeMentions,
     poll:
       safeType === "Poll" && poll?.question && Array.isArray(poll.options)
         ? {
@@ -1404,6 +1521,7 @@ exports.sendGroupMessage = catchAsync(async (req, res) => {
     } else {
       io.to(`group_${id}`).emit("group_new_message", { groupId: id, message: safeMsgObj });
     }
+    emitGroupsListRefresh(io, [...(group.members || []), group.createdBy], { groupId: String(id) });
   }
 
   res.status(201).json({ status: "success", data: safeMsgObj });
@@ -1439,26 +1557,47 @@ exports.voteGroupPoll = catchAsync(async (req, res) => {
   target.votes = exists ? target.votes.filter((v) => String(v) !== uid) : [...target.votes, req.user._id];
   await msg.save();
 
-  const safeMsg = decryptMessageForClient(msg.toObject());
+  const safePollDelta = { _id: String(msg._id), poll: msg.poll };
   const io = req.app.get("io");
-  if (io) io.to(`group_${id}`).emit("group_message_updated", { groupId: id, message: safeMsg });
-  res.status(200).json({ status: "success", data: safeMsg });
+  if (io) io.to(`group_${id}`).emit("group_message_updated", { groupId: id, message: safePollDelta });
+  res.status(200).json({ status: "success", data: safePollDelta });
 });
 
 // ==========================================
-// GLOBAL SEARCH (messages, groups, files, links, users)
+// GLOBAL SEARCH (chats, messages, groups, files, links, users)
 // ==========================================
 exports.globalSearch = catchAsync(async (req, res) => {
   const q = String(req.query.q || "").trim();
-  if (q.length < 2) {
-    return res.status(200).json({
-      status: "success",
-      data: { messages: [], groupMessages: [], files: [], links: [], contacts: [] },
-    });
-  }
-  const regex = new RegExp(q.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+  const hasQuery = q.length >= 1;
+  const escapedQ = q.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = hasQuery ? new RegExp(escapedQ, "i") : null;
+  const terms = hasQuery
+    ? q
+        .slice(0, 80)
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 5)
+        .map((t) => new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"))
+    : [];
+  const matchesAllTerms = (value) => {
+    if (!hasQuery) return true;
+    const text = String(value || "");
+    if (regex.test(text)) return true;
+    return terms.length > 0 && terms.every((t) => t.test(text));
+  };
+
   const uid = req.user._id;
+  const uidStr = String(uid);
   const myBlocked = req.user.blocked_users || [];
+
+  const contactQuery = hasQuery
+    ? buildDiscoverableUserQuery({
+        _id: { $nin: [uid, ...myBlocked] },
+        $or: terms.flatMap((t) => [{ firstName: t }, { lastName: t }]),
+      })
+    : buildDiscoverableUserQuery({
+        _id: { $in: req.user.friends || [], $nin: [uid, ...myBlocked] },
+      });
 
   const [convs, myGroups, blockedMe, contacts] = await Promise.all([
     // Projection omits heavy base64 file payloads from search RAM scan!
@@ -1466,6 +1605,8 @@ exports.globalSearch = catchAsync(async (req, res) => {
       { participants: uid },
       {
         participants: 1,
+        deleted_for: 1,
+        updatedAt: 1,
         "messages._id": 1,
         "messages.text": 1,
         "messages.fileName": 1,
@@ -1475,20 +1616,19 @@ exports.globalSearch = catchAsync(async (req, res) => {
         "messages.deleted_for": 1,
       }
     )
-      .populate("participants", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+      .populate("participants", `_id firstName lastName avatar status privacy friends ${AUDIENCE_USER_SELECT}`)
       .lean(),
-    Group.find({ members: uid }).select("_id name avatar").lean(),
+    Group.find({ $or: [{ createdBy: uid }, { members: uid }] })
+      .select("_id name description avatar members memberNames lastMessage lastMessageAt updatedAt createdAt")
+      .sort({ lastMessageAt: -1, updatedAt: -1 })
+      .lean(),
     User.find({ blocked_users: uid }).select("_id").lean(),
-    User.find(
-      buildDiscoverableUserQuery({
-        _id: { $nin: [uid, ...myBlocked] },
-        $or: [{ firstName: regex }, { lastName: regex }],
-      })
-    )
+    User.find(contactQuery)
       .select(`_id firstName lastName avatar status about privacy friends ${AUDIENCE_USER_SELECT}`)
-      .limit(10)
+      .limit(20)
       .lean(),
   ]);
+
   const blockedMeSet = new Set(blockedMe.map((u) => String(u._id)));
   const safeContacts = contacts
     .filter((c) => !blockedMeSet.has(String(c._id)))
@@ -1503,23 +1643,55 @@ exports.globalSearch = catchAsync(async (req, res) => {
         about: resolved.about,
       };
     })
-    .filter((c) => regex.test(c.firstName || "") || regex.test(c.lastName || ""));
+    .filter((c) => matchesAllTerms(`${c.firstName || ""} ${c.lastName || ""}`.trim()));
 
+  const conversations = [];
   const messages = [];
   const files = [];
   const links = [];
 
   for (const c of convs) {
-    const rawPartner = (c.participants || []).find((p) => String(p._id) !== String(uid));
+    const rawPartner = (c.participants || []).find((p) => String(p?._id || p) !== uidStr);
     const partner = rawPartner
       ? resolveProfileForViewer(rawPartner, uid, { respectPrivacy: true })
       : null;
-    const partnerName = partner ? `${partner.firstName || ""} ${partner.lastName || ""}`.trim() : "Chat";
-    for (const m of c.messages || []) {
+    const partnerName = partner
+      ? `${partner.firstName || ""} ${partner.lastName || ""}`.trim() || "Chat"
+      : "Chat";
+
+    const visibleMsgs = (c.messages || []).filter(
+      (m) => !(m.deleted_for || []).some((id) => String(id) === uidStr)
+    );
+    const isChatDeleted = (c.deleted_for || []).some((id) => String(id) === uidStr);
+    if (isChatDeleted && visibleMsgs.length === 0) continue;
+
+    const latestMsg = visibleMsgs.length > 0 ? visibleMsgs[visibleMsgs.length - 1] : null;
+    const latestPlain = latestMsg && !latestMsg.deleted ? decryptTextAtRest(latestMsg.text || "") : "";
+    const latestTime = latestMsg?.created_at || c.updatedAt || null;
+
+    if (!hasQuery || matchesAllTerms(partnerName) || matchesAllTerms(latestPlain)) {
+      conversations.push({
+        id: c._id,
+        conversationId: c._id,
+        partnerId: partner?._id || "",
+        partnerName,
+        partnerAvatar: partner?.avatar || "",
+        online: partner?.status === "Online",
+        lastMessage:
+          latestPlain && !latestPlain.startsWith("e2ee:")
+            ? latestPlain
+            : latestMsg?.fileName || (latestMsg?.type === "Media" ? "Photo" : ""),
+        created_at: latestTime,
+      });
+    }
+
+    if (!hasQuery) continue;
+
+    for (const m of visibleMsgs) {
       if (m.deleted) continue;
-      if ((m.deleted_for || []).some((id) => String(id) === String(uid))) continue;
       const plainText = decryptTextAtRest(m.text || "");
-      const textMatch = plainText && regex.test(plainText);
+      const searchableText = plainText.startsWith("e2ee:") ? "" : plainText;
+      const textMatch = searchableText && regex.test(searchableText);
       const fileMatch = m.fileName && regex.test(m.fileName);
       if (textMatch || fileMatch) {
         const hit = {
@@ -1528,40 +1700,67 @@ exports.globalSearch = catchAsync(async (req, res) => {
           partnerName,
           partnerAvatar: partner?.avatar || "",
           type: m.type,
-          text: plainText,
+          text: searchableText,
           fileName: m.fileName || "",
           created_at: m.created_at,
         };
         if (messages.length < 40) messages.push(hit);
         if (m.fileName && files.length < 20) files.push(hit);
-        if (plainText && /https?:\/\//i.test(plainText) && links.length < 20) links.push(hit);
+        if (searchableText && /https?:\/\//i.test(searchableText) && links.length < 20) links.push(hit);
       }
     }
   }
 
+  const matchedGroups = myGroups
+    .filter((g) => {
+      if (!hasQuery) return true;
+      const haystack = [
+        g.name || "",
+        g.description || "",
+        Array.isArray(g.memberNames) ? g.memberNames.join(" ") : "",
+        g.lastMessage || "",
+      ].join(" ");
+      return matchesAllTerms(haystack);
+    })
+    .map((g) => ({
+      id: g._id,
+      groupId: g._id,
+      name: g.name || "Group",
+      description: g.description || "",
+      avatar: g.avatar || "",
+      memberCount: Array.isArray(g.members) ? g.members.length : 0,
+      lastMessage: g.lastMessage || "Group created",
+      lastMessageAt: g.lastMessageAt || g.updatedAt || g.createdAt,
+    }));
+
   const groupIds = myGroups.map((g) => g._id);
   const groupNameMap = new Map(myGroups.map((g) => [String(g._id), g.name]));
-  const rawGMsgs = groupIds.length
-    ? await GroupMessage.find({
-        group: { $in: groupIds },
-        deleted: { $ne: true },
-        deletedFor: { $ne: uid },
-      })
-        .select("-file")
-        .populate("sender", `_id firstName lastName privacy friends ${AUDIENCE_USER_SELECT}`)
-        .sort({ createdAt: -1 })
-        .limit(200)
-        .lean()
-    : [];
+  const rawGMsgs =
+    hasQuery && groupIds.length
+      ? await GroupMessage.find({
+          group: { $in: groupIds },
+          deleted: { $ne: true },
+          deletedFor: { $ne: uid },
+        })
+          .select("-file")
+          .populate("sender", `_id firstName lastName privacy friends ${AUDIENCE_USER_SELECT}`)
+          .sort({ createdAt: -1 })
+          .limit(500)
+          .lean()
+      : [];
   const gMsgs = rawGMsgs
     .map((m) => ({ ...m, text: decryptTextAtRest(m.text || "") }))
     .filter((m) => (m.text && regex.test(m.text)) || (m.fileName && regex.test(m.fileName)))
-    .slice(0, 25);
+    .slice(0, 30);
+
+  conversations.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
 
   res.status(200).json({
     status: "success",
     data: {
-      messages: messages.sort((a, b) => new Date(b.created_at) - new Date(a.created_at)),
+      conversations,
+      groups: matchedGroups,
+      messages: messages.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)),
       groupMessages: gMsgs.map((m) => {
         const sender = m.sender ? resolveMinimalUserForViewer(m.sender, uid, { respectPrivacy: true }) : null;
         return {
@@ -2128,27 +2327,67 @@ exports.updateStatusPrivacy = catchAsync(async (req, res) => {
 // ==========================================
 // SHAREABLE CALL LINKS
 // ==========================================
+function formatPopulatedCallLink(linkDoc, viewerId) {
+  if (!linkDoc) return null;
+  const obj = typeof linkDoc.toObject === "function" ? linkDoc.toObject() : { ...linkDoc };
+  if (obj.creator) {
+    const resolvedCreator = resolveMinimalUserForViewer(obj.creator, viewerId, { respectPrivacy: true });
+    obj.creator = resolvedCreator || obj.creator;
+  }
+  if (Array.isArray(obj.participants)) {
+    const seen = new Set();
+    obj.participants = obj.participants
+      .map((p) => ({
+        ...p,
+        user: p.user ? resolveMinimalUserForViewer(p.user, viewerId, { respectPrivacy: true }) : p.user,
+      }))
+      .filter((p) => {
+        const pid = String(p.user?._id || p.user || "");
+        if (!pid || seen.has(pid)) return false;
+        seen.add(pid);
+        return true;
+      });
+  }
+  obj.isCreator = String(obj.creator?._id || obj.creator || "") === String(viewerId);
+  return obj;
+}
+
 exports.getCallLinks = catchAsync(async (req, res) => {
-  const links = await CallLink.find({ creator: req.user._id, active: true })
+  const now = new Date();
+  const links = await CallLink.find({
+    creator: req.user._id,
+    active: true,
+    $or: [{ expiresAt: { $gt: now } }, { expiresAt: { $exists: false } }],
+  })
+    .populate("creator", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+    .populate("participants.user", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
     .sort({ createdAt: -1 })
-    .limit(20);
-  res.status(200).json({ status: "success", data: links });
+    .limit(50);
+  res.status(200).json({
+    status: "success",
+    data: links.map((l) => formatPopulatedCallLink(l, req.user._id)),
+  });
 });
 
 exports.createCallLink = catchAsync(async (req, res) => {
-  const code = crypto.randomBytes(5).toString("hex");
+  const code = crypto.randomBytes(5).toString("hex").toLowerCase();
+  const cleanTitle = String(req.body.title || "Track-Chat Call").trim().slice(0, 80) || "Track-Chat Call";
   const link = await CallLink.create({
     code,
     creator: req.user._id,
-    title: String(req.body.title || "Track-Chat Call").trim().slice(0, 80),
+    title: cleanTitle,
     callType: req.body.callType === "audio" ? "audio" : "video",
   });
-  res.status(201).json({ status: "success", data: link });
+  await link.populate("creator", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
+  res.status(201).json({
+    status: "success",
+    data: formatPopulatedCallLink(link, req.user._id),
+  });
 });
 
 exports.getCallLinkByCode = catchAsync(async (req, res) => {
-  const code = String(req.params.code || "").trim();
-  if (!/^[a-f0-9]{6,32}$/i.test(code)) {
+  const code = String(req.params.code || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{6,32}$/.test(code)) {
     return res.status(400).json({ status: "error", message: "Invalid call link code" });
   }
   const link = await CallLink.findOne({
@@ -2165,22 +2404,12 @@ exports.getCallLinkByCode = catchAsync(async (req, res) => {
     (link.creator?.blocked_users || []).some((b) => String(b) === String(viewerId)) ||
     (req.user.blocked_users || []).some((b) => String(b) === creatorId);
   if (isBlocked) return res.status(403).json({ status: "error", message: "Not authorized to access this call link" });
-  const linkObj = link.toObject();
-  if (linkObj.creator) {
-    linkObj.creator = resolveMinimalUserForViewer(linkObj.creator, viewerId, { respectPrivacy: true });
-  }
-  if (Array.isArray(linkObj.participants)) {
-    linkObj.participants = linkObj.participants.map((p) => ({
-      ...p,
-      user: p.user ? resolveMinimalUserForViewer(p.user, viewerId, { respectPrivacy: true }) : p.user,
-    }));
-  }
-  res.status(200).json({ status: "success", data: linkObj });
+  res.status(200).json({ status: "success", data: formatPopulatedCallLink(link, viewerId) });
 });
 
 exports.joinCallLink = catchAsync(async (req, res) => {
-  const code = String(req.params.code || "").trim();
-  if (!/^[a-f0-9]{6,32}$/i.test(code)) {
+  const code = String(req.params.code || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{6,32}$/.test(code)) {
     return res.status(400).json({ status: "error", message: "Invalid call link code" });
   }
   const link = await CallLink.findOne({
@@ -2196,12 +2425,60 @@ exports.joinCallLink = catchAsync(async (req, res) => {
     (req.user.blocked_users || []).some((b) => String(b) === String(link.creator));
   if (isBlocked) return res.status(403).json({ status: "error", message: "Not authorized to join this call link" });
 
-  const updated = await CallLink.findOneAndUpdate(
+  let updated = await CallLink.findOneAndUpdate(
     { _id: link._id, "participants.user": { $ne: req.user._id }, "participants.50": { $exists: false } },
     { $push: { participants: { user: req.user._id, joinedAt: new Date() } } },
     { returnDocument: "after" }
-  );
-  res.status(200).json({ status: "success", data: updated || link });
+  )
+    .populate("creator", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+    .populate("participants.user", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
+
+  if (!updated) {
+    updated = await CallLink.findById(link._id)
+      .populate("creator", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+      .populate("participants.user", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
+  }
+
+  const formatted = formatPopulatedCallLink(updated || link, req.user._id);
+  const io = req.app.get("io");
+  if (io) {
+    io.to(`call_link_${code}`).emit("call_link_updated", {
+      code,
+      participantsCount: formatted?.participants?.length || 0,
+      action: "joined",
+      userId: uid,
+    });
+  }
+  res.status(200).json({ status: "success", data: formatted });
+});
+
+exports.leaveCallLink = catchAsync(async (req, res) => {
+  const code = String(req.params.code || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{6,32}$/.test(code)) {
+    return res.status(400).json({ status: "error", message: "Invalid call link code" });
+  }
+  const updated = await CallLink.findOneAndUpdate(
+    { code, active: true },
+    { $pull: { participants: { user: req.user._id } } },
+    { returnDocument: "after" }
+  )
+    .populate("creator", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`)
+    .populate("participants.user", `_id firstName lastName avatar privacy friends ${AUDIENCE_USER_SELECT}`);
+
+  if (!updated) {
+    return res.status(404).json({ status: "error", message: "Call link not found or expired" });
+  }
+  const formatted = formatPopulatedCallLink(updated, req.user._id);
+  const io = req.app.get("io");
+  if (io) {
+    io.to(`call_link_${code}`).emit("call_link_updated", {
+      code,
+      participantsCount: formatted?.participants?.length || 0,
+      action: "left",
+      userId: String(req.user._id),
+    });
+  }
+  res.status(200).json({ status: "success", data: formatted });
 });
 
 exports.revokeCallLink = catchAsync(async (req, res) => {
@@ -2215,6 +2492,13 @@ exports.revokeCallLink = catchAsync(async (req, res) => {
   );
   if (!revoked) {
     return res.status(404).json({ status: "error", message: "Call link not found" });
+  }
+  const io = req.app.get("io");
+  if (io && revoked.code) {
+    io.to(`call_link_${String(revoked.code).toLowerCase()}`).emit("call_link_revoked", {
+      code: String(revoked.code).toLowerCase(),
+      id: String(revoked._id),
+    });
   }
   res.status(200).json({ status: "success", message: "Call link revoked" });
 });

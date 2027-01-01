@@ -184,6 +184,7 @@ app.get("/health", (req, res) => {
   res.status(200).json({
     status: "ok",
     features: true,
+    groupCalls: true,
     uptimeSec: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
   });
